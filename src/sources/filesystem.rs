@@ -5,8 +5,12 @@
 //! directory or other non-regular file is Source unavailability. Enforces
 //! the same byte limit as the HTTP(S) adapter.
 
+use std::fs::{File, OpenOptions};
 use std::io::Read;
-use std::path::{Path, PathBuf};
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 
 use async_trait::async_trait;
 
@@ -38,25 +42,58 @@ impl FilesystemSource {
 impl Source for FilesystemSource {
     async fn fetch(&self, key: &UpstreamKey) -> Result<FetchedObject, SourceError> {
         let root = self.root.clone();
-        let segments = key.segments.clone();
+        let segments = key.segments().to_vec();
         let limits = self.limits;
-        tokio::task::spawn_blocking(move || fetch_blocking(&root, &segments, &limits))
+        self.limits
+            .within(run_cancellable(move |cancel| {
+                fetch_blocking(&root, &segments, &limits, cancel)
+            }))
             .await
-            .map_err(|_| unavailable("filesystem worker task failed"))?
     }
 
     async fn identify(&self, key: &UpstreamKey) -> Result<Option<IdentifiedObject>, SourceError> {
         let root = self.root.clone();
-        let segments = key.segments.clone();
+        let segments = key.segments().to_vec();
         let limits = self.limits;
         self.limits
-            .within(async move {
-                tokio::task::spawn_blocking(move || identify_blocking(&root, &segments, &limits))
-                    .await
-                    .map_err(|_| unavailable("filesystem worker task failed"))?
-            })
+            .within(run_cancellable(move |cancel| {
+                identify_blocking(&root, &segments, &limits, cancel)
+            }))
             .await
     }
+}
+
+/// Run blocking filesystem work and stop it when the caller gives up.
+///
+/// Dropping a `spawn_blocking` handle does not stop the closure: a read
+/// abandoned by a timeout would keep filling its buffer after the request
+/// released its derivation permit. The flag is raised when this future is
+/// dropped or finishes, and the read loop checks it between chunks, so
+/// abandoned work ends within one chunk.
+async fn run_cancellable<T, F>(work: F) -> Result<T, SourceError>
+where
+    T: Send + 'static,
+    F: FnOnce(&AtomicBool) -> Result<T, SourceError> + Send + 'static,
+{
+    struct CancelOnDrop(Arc<AtomicBool>);
+    impl Drop for CancelOnDrop {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Relaxed);
+        }
+    }
+
+    let cancel = Arc::new(AtomicBool::new(false));
+    let _guard = CancelOnDrop(cancel.clone());
+    tokio::task::spawn_blocking(move || {
+        // A request that timed out while this job was still queued must
+        // not start the walk at all.
+        if cancel.load(Ordering::Relaxed) {
+            return Err(SourceError::Timeout);
+        }
+        work(&cancel)
+    })
+    .await
+    .map_err(|_| unavailable("filesystem worker task failed"))?
 }
 
 fn unavailable(detail: &str) -> SourceError {
@@ -66,62 +103,126 @@ fn unavailable(detail: &str) -> SourceError {
     }
 }
 
-struct ResolvedFile {
-    path: PathBuf,
+fn io_unavailable(what: &str, err: &std::io::Error) -> SourceError {
+    SourceError::Unavailable {
+        upstream_status: None,
+        detail: format!("{what} ({:?})", err.kind()),
+    }
+}
+
+fn not_found() -> SourceError {
+    SourceError::NotFound {
+        upstream_status: None,
+    }
+}
+
+/// The opened Source Object and the metadata of that same open file.
+struct OpenedFile {
+    file: File,
     metadata: std::fs::Metadata,
 }
 
 /// Walk `segments` beneath `root` component by component using
-/// `symlink_metadata` so symlinks are detected, never followed.
-fn resolve_file(
+/// `symlink_metadata` so symlinks are detected, never followed, then open
+/// the final component with `O_NOFOLLOW`.
+///
+/// Type, size, and identity come from `fstat` on the opened descriptor, not
+/// from the path walk: a file or symlink swapped in after the walk is never
+/// read under the walked file's identity. `O_NONBLOCK` keeps a FIFO
+/// swapped in after the walk from blocking the open, and `O_NOCTTY` keeps
+/// a tty from becoming the controlling terminal; both are then rejected as
+/// non-regular.
+fn open_file(
     root: &Path,
     segments: &[String],
     limits: &FetchLimits,
-) -> Result<ResolvedFile, SourceError> {
+    cancel: &AtomicBool,
+) -> Result<OpenedFile, SourceError> {
+    // Checked before every filesystem call: a syscall already blocked
+    // cannot be interrupted, but none starts after the caller gave up.
+    let check_cancel = || {
+        if cancel.load(Ordering::Relaxed) {
+            Err(SourceError::Timeout)
+        } else {
+            Ok(())
+        }
+    };
     if segments.is_empty() {
         return Err(unavailable("empty upstream key"));
     }
 
     let mut path = root.to_path_buf();
-    let mut metadata = None;
     for (index, segment) in segments.iter().enumerate() {
+        // Each segment must be exactly one normal component, spelled as
+        // given: `..`, `.`, an absolute segment, or a separator would leave
+        // the root. `components()` normalizes `a/` and `a/.` to `a`, but a
+        // trailing slash makes `lstat` follow a symlink, so the component
+        // must equal the whole segment.
+        let mut components = Path::new(segment).components();
+        if !matches!(
+            (components.next(), components.next()),
+            (Some(Component::Normal(name)), None) if name == segment.as_str()
+        ) {
+            return Err(unavailable("invalid path segment"));
+        }
         path.push(segment);
+        check_cancel()?;
         let step = match std::fs::symlink_metadata(&path) {
             Ok(metadata) => metadata,
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                return Err(SourceError::NotFound {
-                    upstream_status: None,
-                });
+            // An intermediate component that is not a directory means the
+            // key cannot name an object: absence, not a fault.
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                ) =>
+            {
+                return Err(not_found())
             }
-            Err(_) => return Err(unavailable("filesystem metadata read failed")),
+            Err(err) => return Err(io_unavailable("filesystem metadata read failed", &err)),
         };
-
         if step.file_type().is_symlink() {
             // Every symlink below the root is rejected, whether it points
             // inside or outside the root.
             return Err(unavailable("symlink in source path"));
         }
-
-        let is_last = index + 1 == segments.len();
-        if is_last {
-            if !step.is_file() {
-                return Err(unavailable("source path is not a regular file"));
-            }
-            limits.admit(step.len(), None)?;
-            metadata = Some(step);
-        } else if !step.is_dir() {
-            // An intermediate component that is not a directory means the
-            // full key cannot name an object: absence, not a fault.
-            return Err(SourceError::NotFound {
-                upstream_status: None,
-            });
+        // Never open a known non-regular final component: opening a device
+        // can have side effects. `fstat` below stays the authority.
+        if index + 1 == segments.len() && !step.is_file() {
+            return Err(unavailable("source path is not a regular file"));
         }
     }
 
-    Ok(ResolvedFile {
-        path,
-        metadata: metadata.expect("last segment always records metadata"),
-    })
+    check_cancel()?;
+    let file = match OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_NOCTTY)
+        .open(&path)
+    {
+        Ok(file) => file,
+        // Replaced between the walk and the open.
+        Err(err)
+            if matches!(
+                err.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+            ) =>
+        {
+            return Err(not_found())
+        }
+        Err(err) if err.raw_os_error() == Some(libc::ELOOP) => {
+            return Err(unavailable("symlink in source path"))
+        }
+        Err(err) => return Err(io_unavailable("filesystem open failed", &err)),
+    };
+    check_cancel()?;
+    let metadata = file
+        .metadata()
+        .map_err(|err| io_unavailable("filesystem metadata read failed", &err))?;
+    if !metadata.is_file() {
+        return Err(unavailable("source path is not a regular file"));
+    }
+    limits.admit(metadata.len(), None)?;
+    Ok(OpenedFile { file, metadata })
 }
 
 fn file_identity(segments: &[String], metadata: &std::fs::Metadata) -> Option<ObjectIdentity> {
@@ -143,10 +244,11 @@ fn fetch_blocking(
     root: &Path,
     segments: &[String],
     limits: &FetchLimits,
+    cancel: &AtomicBool,
 ) -> Result<FetchedObject, SourceError> {
-    let resolved = resolve_file(root, segments, limits)?;
-    let identity = file_identity(segments, &resolved.metadata);
-    let mut fetched = read_limited(&resolved.path, limits, resolved.metadata.len())?;
+    let opened = open_file(root, segments, limits, cancel)?;
+    let identity = file_identity(segments, &opened.metadata);
+    let mut fetched = read_all_limited(opened.file, limits, opened.metadata.len(), cancel)?;
     fetched.identity = identity;
     Ok(fetched)
 }
@@ -155,50 +257,37 @@ fn identify_blocking(
     root: &Path,
     segments: &[String],
     limits: &FetchLimits,
+    cancel: &AtomicBool,
 ) -> Result<Option<IdentifiedObject>, SourceError> {
-    let resolved = resolve_file(root, segments, limits)?;
+    let opened = open_file(root, segments, limits, cancel)?;
     Ok(
-        file_identity(segments, &resolved.metadata).map(|identity| IdentifiedObject {
+        file_identity(segments, &opened.metadata).map(|identity| IdentifiedObject {
             identity,
             upstream_status: None,
         }),
     )
 }
 
-/// Read the file in chunks, enforcing the byte limit again while reading
-/// (the metadata check above may not reflect the bytes actually read).
-fn read_limited(
-    path: &Path,
-    limits: &FetchLimits,
-    size_hint: u64,
-) -> Result<FetchedObject, SourceError> {
-    let file = match std::fs::File::open(path) {
-        Ok(file) => file,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-            return Err(SourceError::NotFound {
-                upstream_status: None,
-            });
-        }
-        Err(_) => return Err(unavailable("filesystem open failed")),
-    };
-    read_all_limited(file, limits, size_hint)
-}
-
-/// The chunked read loop, split from the file open so the `Interrupted`
-/// retry and the streaming byte limit can be exercised with an arbitrary
-/// reader. `size_hint` is the length the file metadata reported.
+/// The chunked read loop, enforcing the byte limit on the bytes actually
+/// read (the size `fstat` reported may not match them). Split from the
+/// open so the `Interrupted` retry, the streaming limit, and cancellation
+/// can be exercised with an arbitrary reader.
 fn read_all_limited(
     mut reader: impl Read,
     limits: &FetchLimits,
     size_hint: u64,
+    cancel: &AtomicBool,
 ) -> Result<FetchedObject, SourceError> {
     let mut body = limits.body(Some(size_hint), None)?;
     let mut chunk = [0u8; READ_CHUNK_BYTES];
     loop {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(SourceError::Timeout);
+        }
         let read = match reader.read(&mut chunk) {
             Ok(read) => read,
             Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(_) => return Err(unavailable("filesystem read failed")),
+            Err(err) => return Err(io_unavailable("filesystem read failed", &err)),
         };
         if read == 0 {
             break;
@@ -268,6 +357,7 @@ mod tests {
             },
             &limits(1024),
             0,
+            &AtomicBool::new(false),
         )
         .expect("interrupted reads must be retried");
         assert_eq!(fetched.bytes, b"abcdef");
@@ -282,6 +372,7 @@ mod tests {
                 },
                 &limits(1024),
                 0,
+                &AtomicBool::new(false),
             ),
             "non-Interrupted read error",
         );
@@ -297,6 +388,7 @@ mod tests {
             },
             &limits(4),
             0,
+            &AtomicBool::new(false),
         );
         assert!(
             matches!(over, Err(SourceError::TooLarge { .. })),
@@ -309,30 +401,95 @@ mod tests {
             },
             &limits(4),
             0,
+            &AtomicBool::new(false),
         )
         .expect("exactly max_bytes must be accepted");
         assert_eq!(exact.bytes, b"1234");
     }
 
-    /// Open errors: absence maps to NotFound; any other open failure (here
-    /// an invalid path with an embedded NUL) maps to unavailability, never
-    /// to absence.
+    /// A raised cancel flag stops the read before the next chunk.
     #[test]
-    fn open_errors_distinguish_absence_from_unavailability() {
-        let dir = tempfile::tempdir().unwrap();
-        let missing = read_limited(&dir.path().join("missing.jpg"), &limits(1024), 0);
-        assert!(
-            matches!(
-                missing,
-                Err(SourceError::NotFound {
-                    upstream_status: None
-                })
-            ),
-            "missing file must be NotFound, got {missing:?}"
+    fn cancelled_reads_stop_with_timeout() {
+        let result = read_all_limited(
+            ScriptedReader {
+                script: vec![Ok(b"abc".to_vec())],
+            },
+            &limits(1024),
+            0,
+            &AtomicBool::new(true),
         );
+        assert!(
+            matches!(result, Err(SourceError::Timeout)),
+            "cancelled read must be Timeout, got {result:?}"
+        );
+    }
+
+    /// A raised cancel flag stops the walk before any filesystem call.
+    #[test]
+    fn cancelled_walks_stop_with_timeout() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("photo.jpg"), b"x").unwrap();
+        let result = identify_blocking(
+            dir.path(),
+            &["photo.jpg".to_string()],
+            &limits(1024),
+            &AtomicBool::new(true),
+        );
+        assert!(
+            matches!(result, Err(SourceError::Timeout)),
+            "cancelled walk must be Timeout, got {result:?}"
+        );
+    }
+
+    /// Segments that are not exactly one normal path component never leave
+    /// the root, even when an `UpstreamKey` is built outside request
+    /// parsing.
+    #[test]
+    fn segments_that_leave_the_root_are_unavailable() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("inside.jpg"), b"x").unwrap();
+        for segment in [
+            "..",
+            ".",
+            "/etc/passwd",
+            "a/b",
+            "",
+            "a/",
+            "a/.",
+            "a//",
+            "a/./",
+        ] {
+            assert_unavailable(
+                fetch_blocking(
+                    &dir.path().join("sub"),
+                    &[segment.to_string()],
+                    &limits(1024),
+                    &AtomicBool::new(false),
+                ),
+                segment,
+            );
+        }
+    }
+
+    /// A FIFO at the final component is rejected as non-regular without
+    /// blocking the open.
+    #[test]
+    fn fifo_is_unavailable_without_blocking() {
+        let dir = tempfile::tempdir().unwrap();
+        let fifo = dir.path().join("pipe");
+        let status = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .expect("run mkfifo");
+        assert!(status.success());
         assert_unavailable(
-            read_limited(&dir.path().join("nul\0byte"), &limits(1024), 0),
-            "invalid path open error",
+            fetch_blocking(
+                dir.path(),
+                &["pipe".to_string()],
+                &limits(1024),
+                &AtomicBool::new(false),
+            ),
+            "fifo",
         );
     }
 
@@ -342,7 +499,12 @@ mod tests {
     fn metadata_errors_other_than_absence_are_unavailable() {
         let dir = tempfile::tempdir().unwrap();
         assert_unavailable(
-            fetch_blocking(dir.path(), &["nul\0byte".to_string()], &limits(1024)),
+            fetch_blocking(
+                dir.path(),
+                &["nul\0byte".to_string()],
+                &limits(1024),
+                &AtomicBool::new(false),
+            ),
             "invalid path metadata error",
         );
     }

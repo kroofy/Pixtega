@@ -1,8 +1,11 @@
 //! Structured JSON logs on standard output.
 //!
 //! One completion event per request. Fields are stable and low-cardinality;
-//! response bodies and credentials are never logged. Source failures with an internal `detail` emit a separate
-//! warn event immediately before the completion line.
+//! response bodies and credentials are never logged. Source and processing
+//! failures with an internal `detail` emit a separate diagnostic event
+//! immediately before the completion line.
+
+use std::io::Write;
 
 use serde::{Serialize, Serializer};
 
@@ -82,22 +85,32 @@ impl Serialize for OutputFormat {
     }
 }
 
-/// Warn-level diagnostic for a source failure. Carries the adapter `detail`
-/// string (already log-safe: no URLs, credentials, or response bodies).
-/// Kept off [`Completion`] so that event's field set stays closed
-/// and low-cardinality.
+/// Diagnostic for a failed Source fetch or derivation. Carries the
+/// internal `detail` string (already log-safe: no URLs, credentials, or
+/// response bodies). Kept off [`Completion`] so that event's field set
+/// stays closed and low-cardinality.
 #[derive(Debug, Serialize)]
-pub struct SourceErrorEvent {
+pub struct ErrorEvent {
     pub event: &'static str,
     pub level: &'static str,
     pub detail: String,
 }
 
-impl SourceErrorEvent {
-    pub fn new(detail: impl Into<String>) -> Self {
-        SourceErrorEvent {
+impl ErrorEvent {
+    /// A Source failure: `source_error`, warn level.
+    pub fn source(detail: impl Into<String>) -> Self {
+        ErrorEvent {
             event: "source_error",
             level: "warn",
+            detail: detail.into(),
+        }
+    }
+
+    /// A processing failure: `process_error`, error level.
+    pub fn process(detail: impl Into<String>) -> Self {
+        ErrorEvent {
+            event: "process_error",
+            level: "error",
             detail: detail.into(),
         }
     }
@@ -107,12 +120,23 @@ impl SourceErrorEvent {
     }
 }
 
+/// The readiness line: the socket is bound and requests are accepted.
+pub fn emit_listening(address: std::net::SocketAddr) {
+    emit_json(&serde_json::json!({
+        "event": "listening",
+        "address": address.to_string(),
+    }));
+}
+
 fn emit_json<T: Serialize>(value: &T) {
     // serde_json can only fail here on non-string map keys; these structs
     // have none, so a failure is unreachable.
-    if let Ok(line) = serde_json::to_string(value) {
-        println!("{line}");
-    }
+    let Ok(line) = serde_json::to_string(value) else {
+        return;
+    };
+    // `println!` panics when stdout is gone (EPIPE once a log reader
+    // exits); a lost log line must not fail the request it describes.
+    let _ = writeln!(std::io::stdout().lock(), "{line}");
 }
 
 #[cfg(test)]

@@ -137,7 +137,7 @@ fn valid_nested_path_resolves_mount_key_and_transform() {
         "media/photos/2024/example.6acca6c1.jpg"
     );
     assert_eq!(
-        resolved.upstream_key.segments,
+        resolved.upstream_key.segments(),
         vec!["media", "photos", "2024", "example.6acca6c1.jpg"]
     );
     assert_eq!(

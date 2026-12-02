@@ -12,6 +12,8 @@
 
 use std::fmt;
 
+use axum::http::StatusCode;
+
 /// Stable, low-cardinality request outcome for the completion log event.
 /// This is a closed set; do not add variants without updating the
 /// documented outcome set (README "Observability").
@@ -80,8 +82,8 @@ pub enum RequestError {
 }
 
 impl RequestError {
-    pub fn status(&self) -> u16 {
-        400
+    pub fn status(&self) -> StatusCode {
+        StatusCode::BAD_REQUEST
     }
 
     pub fn outcome(&self) -> Outcome {
@@ -140,12 +142,12 @@ pub enum SourceError {
 }
 
 impl SourceError {
-    pub fn status(&self) -> u16 {
+    pub fn status(&self) -> StatusCode {
         match self {
-            SourceError::NotFound { .. } => 404,
-            SourceError::Unavailable { .. } => 502,
-            SourceError::TooLarge { .. } => 502,
-            SourceError::Timeout => 504,
+            SourceError::NotFound { .. } => StatusCode::NOT_FOUND,
+            SourceError::Unavailable { .. } => StatusCode::BAD_GATEWAY,
+            SourceError::TooLarge { .. } => StatusCode::BAD_GATEWAY,
+            SourceError::Timeout => StatusCode::GATEWAY_TIMEOUT,
         }
     }
 
@@ -216,12 +218,26 @@ pub enum ProcessError {
 }
 
 impl ProcessError {
-    pub fn status(&self) -> u16 {
+    pub fn status(&self) -> StatusCode {
         match self {
-            ProcessError::Undecodable { .. } => 502,
-            ProcessError::TooManyPixels => 502,
-            ProcessError::Flatten { .. } => 500,
-            ProcessError::Encode { .. } => 500,
+            ProcessError::Undecodable { .. } => StatusCode::BAD_GATEWAY,
+            ProcessError::TooManyPixels => StatusCode::BAD_GATEWAY,
+            ProcessError::Flatten { .. } => StatusCode::INTERNAL_SERVER_ERROR,
+            ProcessError::Encode { .. } => StatusCode::INTERNAL_SERVER_ERROR,
+        }
+    }
+
+    /// Internal diagnostic for logs. Never part of the public JSON body.
+    pub fn detail(&self) -> Option<&str> {
+        match self {
+            ProcessError::Undecodable { detail }
+            | ProcessError::Flatten { detail }
+            | ProcessError::Encode { detail }
+                if !detail.is_empty() =>
+            {
+                Some(detail)
+            }
+            _ => None,
         }
     }
 

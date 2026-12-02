@@ -170,7 +170,10 @@ success_immutable = true</code></pre>
       A source failure with an internal <code>detail</code> (S3 dispatch vs
       service error, HTTP connect vs unexpected status) also emits a
       separate <code>{"event":"source_error","level":"warn","detail":"..."}</code>
-      line immediately before <code>request_completed</code>.
+      line immediately before <code>request_completed</code>, and a
+      processing failure emits
+      <code>{"event":"process_error","level":"error","detail":"..."}</code>
+      the same way.
       <code>detail</code> never appears in the client JSON body.
       Response bodies, credentials, and query strings are never
       logged.

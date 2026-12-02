@@ -245,7 +245,7 @@ impl HttpSource {
                 .path_segments_mut()
                 .map_err(|_| unavailable(None, "base URL cannot carry path segments"))?;
             segments.pop_if_empty();
-            segments.extend(&key.segments);
+            segments.extend(key.segments());
         }
         Ok(url)
     }
