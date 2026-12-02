@@ -322,7 +322,10 @@ mount, output width/format, upstream status, byte counts, and elapsed
 milliseconds. When a source failure carries an internal `detail` (for
 example `s3 dispatch failure` vs `s3 service error: AccessDenied`), a
 separate `{"event":"source_error","level":"warn","detail":"..."}` line is
-emitted immediately before `request_completed`. `detail` is for logs only
+emitted immediately before `request_completed`. A processing failure
+(undecodable source, flatten, or encode) likewise emits
+`{"event":"process_error","level":"error","detail":"..."}` with the libvips
+diagnostic. `detail` is for logs only
 and never appears in the client JSON body. Response bodies, credentials,
 and query strings are never logged.
 

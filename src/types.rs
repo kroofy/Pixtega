@@ -77,12 +77,18 @@ pub struct Transform {
 /// filesystem adapter uses them as path components directly.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UpstreamKey {
-    pub segments: Vec<String>,
+    segments: Vec<String>,
 }
 
 impl UpstreamKey {
+    /// Request parsing validates segments before building a key; each
+    /// adapter still refuses segments that are unsafe for its Transport.
     pub fn new(segments: Vec<String>) -> Self {
         UpstreamKey { segments }
+    }
+
+    pub fn segments(&self) -> &[String] {
+        &self.segments
     }
 
     /// The `/`-joined representation (S3 object key).

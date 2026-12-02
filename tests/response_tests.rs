@@ -687,7 +687,7 @@ async fn matching_if_none_match_skips_saturated_derivation_permits() {
         );
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
-    assert_eq!(state.derivation_permits.available_permits(), 0);
+    assert_eq!(state.available_derivation_permits(), 0);
 
     // A request that misses the 304 path queues for the permit held above,
     // so bound the wait and free the permit on failure; otherwise a broken
@@ -958,13 +958,13 @@ async fn a_timed_out_derivation_holds_its_permit_until_the_blocking_work_finishe
 
     // The 504 has been sent but the encode is still running: the one
     // derivation permit stays occupied.
-    assert_eq!(state.derivation_permits.available_permits(), 0);
+    assert_eq!(state.available_derivation_permits(), 0);
     assert_eq!(finished.load(Ordering::SeqCst), 0);
 
     // Only when the blocking work finishes does the permit come back.
     release.store(true, Ordering::SeqCst);
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-    while state.derivation_permits.available_permits() == 0 {
+    while state.available_derivation_permits() == 0 {
         assert!(
             tokio::time::Instant::now() <= deadline,
             "permit must be released once the blocking work finishes"

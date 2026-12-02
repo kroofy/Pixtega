@@ -336,19 +336,23 @@ fn sniff_loader(bytes: &[u8]) -> Result<SniffedKind, ProcessError> {
 /// `avif` only in the compatible-brands list; HEIC files declare neither
 /// brand anywhere and stay rejected.
 fn is_avif_brand(bytes: &[u8]) -> bool {
-    if bytes.len() < 16 || &bytes[4..8] != b"ftyp" {
+    // Size (4), "ftyp" (4), major brand (4), minor version (4), then
+    // compatible brands up to the declared box size. The size is caller
+    // data: one below the 16-byte header (including the 0 "to end of file"
+    // and 1 "64-bit size" escapes) is not a usable ftyp box.
+    let Some(([size, ftyp, major, _minor], rest)) = bytes.as_chunks::<4>().0.split_first_chunk()
+    else {
+        return false;
+    };
+    if ftyp != b"ftyp" {
         return false;
     }
-    let box_len = u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as usize;
-    let end = box_len.min(bytes.len());
-    // Major brand at 8..12, minor version at 12..16, compatible brands after.
+    let box_len = u32::from_be_bytes(*size) as usize;
+    let Some(compatible_len) = box_len.checked_sub(16) else {
+        return false;
+    };
     let is_avif = |brand: &[u8; 4]| matches!(brand, b"avif" | b"avis");
-    let major: &[u8; 4] = bytes[8..12].try_into().expect("length checked above");
-    if is_avif(major) {
-        return true;
-    }
-    let (compatible, _) = bytes[16..end].as_chunks::<4>();
-    compatible.iter().any(is_avif)
+    is_avif(major) || rest.iter().take(compatible_len / 4).any(is_avif)
 }
 
 /// True when a WebP RIFF container has an extended (VP8X) header with the
@@ -377,17 +381,13 @@ fn describe_vips_error(err: &libvips::error::Error) -> String {
 }
 
 /// Return the buffer content as an owned, trimmed String and clear the
-/// buffer, via the safe `VipsApp` API. Empty when the buffer is empty;
-/// non-UTF-8 content (not produced by libvips in practice) also reads as
-/// empty rather than failing — the buffer is best-effort diagnostics only.
+/// buffer. `vips_error_buffer_copy` copies and clears under one lock, so a
+/// message another thread writes afterwards is kept for that thread.
+/// Empty when the buffer is empty; non-UTF-8 bytes are replaced — the
+/// buffer is best-effort diagnostics only.
 fn take_vips_error_buffer() -> String {
-    let app = vips_app();
-    let message = app
-        .error_buffer()
-        .map(|s| s.trim().to_string())
-        .unwrap_or_default();
-    app.error_clear();
-    message
+    init_vips();
+    vips_ffi::error_buffer_copy().trim().to_string()
 }
 
 /// One of the two places in the crate allowed to use `unsafe` (the crate
@@ -395,6 +395,10 @@ fn take_vips_error_buffer() -> String {
 /// libvips calls with no safe wrapper in the pinned `libvips = "=2.3.0"`
 /// bindings. Keep this module minimal and keep `unsafe` out of call sites;
 /// everything else must go through `VipsApp`'s safe methods.
+///
+/// Error-buffer reads come here too: `VipsApp::error_buffer` borrows the
+/// process-global buffer as `&str` with no lock held, so another thread's
+/// failing operation can rewrite it while it is read.
 #[allow(unsafe_code)]
 mod vips_ffi {
     use std::ffi::CStr;
@@ -418,6 +422,26 @@ mod vips_ffi {
                 bytes.len() as _,
             );
             (!ptr.is_null()).then(|| CStr::from_ptr(ptr).to_string_lossy().into_owned())
+        }
+    }
+
+    /// Take the process-global libvips error buffer: copied and cleared
+    /// under libvips' lock. Concurrent failures may still interleave
+    /// messages; the read itself is safe.
+    pub fn error_buffer_copy() -> String {
+        // SAFETY: `vips_error_buffer_copy` copies and clears the buffer
+        // under libvips' own lock and returns a newly allocated NUL-terminated string
+        // owned by the caller (never null in practice; checked anyway). It
+        // is copied into an owned String, then released with `g_free`, the
+        // GLib allocator it came from, exactly once.
+        unsafe {
+            let ptr = bindings::vips_error_buffer_copy();
+            if ptr.is_null() {
+                return String::new();
+            }
+            let copy = CStr::from_ptr(ptr).to_string_lossy().into_owned();
+            bindings::g_free(ptr as *mut c_void);
+            copy
         }
     }
 }
@@ -482,5 +506,46 @@ mod tests {
             described.contains("extra context"),
             "description must include the buffer content, got {described:?}"
         );
+    }
+
+    // ------------------------------------------------ AVIF brand check
+
+    fn ftyp(size: u32, major: &[u8; 4], compatible: &[&[u8; 4]]) -> Vec<u8> {
+        let mut bytes = size.to_be_bytes().to_vec();
+        bytes.extend_from_slice(b"ftyp");
+        bytes.extend_from_slice(major);
+        bytes.extend_from_slice(&[0, 0, 0, 0]);
+        for brand in compatible {
+            bytes.extend_from_slice(*brand);
+        }
+        bytes
+    }
+
+    #[test]
+    fn avif_brand_is_found_as_major_or_compatible_brand() {
+        assert!(is_avif_brand(&ftyp(16, b"avif", &[])));
+        assert!(is_avif_brand(&ftyp(24, b"mif1", &[b"miaf", b"avif"])));
+        assert!(!is_avif_brand(&ftyp(24, b"heic", &[b"mif1", b"heic"])));
+    }
+
+    #[test]
+    fn compatible_brands_beyond_the_declared_box_are_ignored() {
+        assert!(!is_avif_brand(&ftyp(20, b"mif1", &[b"miaf", b"avif"])));
+        // A declared size past the end of the bytes reads what is there.
+        assert!(is_avif_brand(&ftyp(1 << 20, b"mif1", &[b"avif"])));
+    }
+
+    /// Declared box sizes below the 16-byte header, including the 0 and 1
+    /// escapes, are rejected instead of panicking on an inverted slice.
+    #[test]
+    fn undersized_or_truncated_ftyp_boxes_are_not_avif() {
+        for size in [0, 1, 8, 15] {
+            assert!(
+                !is_avif_brand(&ftyp(size, b"heic", &[b"avif"])),
+                "size {size}"
+            );
+        }
+        assert!(!is_avif_brand(&ftyp(24, b"avif", &[])[..15]));
+        assert!(!is_avif_brand(b"\0\0\0\x18ftypavif"));
     }
 }

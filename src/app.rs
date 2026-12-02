@@ -11,13 +11,13 @@ use axum::http::response::Builder;
 use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode, Uri};
 use axum::response::Response;
 use tokio::signal::unix::{signal, SignalKind};
-use tokio::sync::{Notify, Semaphore};
+use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore};
 
 use crate::allocator;
 use crate::config::AppConfig;
 use crate::errors::{ConfigError, Outcome, ProcessError, RequestError, SourceError};
 use crate::etag::derived_etag;
-use crate::logging::{Completion, SourceErrorEvent};
+use crate::logging::{Completion, ErrorEvent};
 use crate::processor;
 use crate::request::parse_request;
 use crate::sources::SourceRegistry;
@@ -49,11 +49,11 @@ pub struct AppState {
     /// at once. Acquired before fetching; released only when the blocking
     /// processing work actually finishes (libvips cannot be cancelled, so a
     /// timed-out derivation keeps occupying its slot until then).
-    pub derivation_permits: Arc<Semaphore>,
+    derivation_permits: Arc<Semaphore>,
     /// Notified each time a derivation's blocking work ends; the wake-up
     /// for [`reclaim_when_idle`].
     derivation_ended: Arc<Notify>,
-    pub process: ProcessFn,
+    process: ProcessFn,
 }
 
 impl AppState {
@@ -82,6 +82,27 @@ impl AppState {
             derivation_ended: Arc::new(Notify::new()),
             process,
         }))
+    }
+
+    /// Derivation permits not currently held.
+    pub fn available_derivation_permits(&self) -> usize {
+        self.derivation_permits.available_permits()
+    }
+}
+
+/// One held derivation slot. Dropping it, on success, error, or a panic in
+/// the processor, releases the permit and wakes [`reclaim_when_idle`].
+struct DerivationSlot {
+    permit: Option<OwnedSemaphorePermit>,
+    ended: Arc<Notify>,
+}
+
+impl Drop for DerivationSlot {
+    fn drop(&mut self) {
+        // Release before notifying: `Drop::drop` runs before the fields
+        // drop, and the reclaim checks that every permit is free.
+        drop(self.permit.take());
+        self.ended.notify_one();
     }
 }
 
@@ -115,13 +136,7 @@ pub async fn run(config: AppConfig) -> Result<(), Box<dyn std::error::Error>> {
     let shutdown = shutdown_signal()?;
     let listener = tokio::net::TcpListener::bind(listen_address).await?;
     let local_address = listener.local_addr()?;
-    println!(
-        "{}",
-        serde_json::json!({
-            "event": "listening",
-            "address": local_address.to_string(),
-        })
-    );
+    crate::logging::emit_listening(local_address);
 
     axum::serve(listener, router)
         .with_graceful_shutdown(shutdown)
@@ -228,7 +243,7 @@ async fn respond<'a>(
     // form evades the 8192-byte limit.
     if uri.to_string().len() > crate::request::MAX_TARGET_BYTES {
         let err = RequestError::TargetTooLong;
-        let response = error_response(state, taxonomy_status(err.status()), err.public_message());
+        let response = error_response(state, err.status(), err.public_message());
         return (response, Completion::new(err.outcome()));
     }
 
@@ -236,8 +251,7 @@ async fn respond<'a>(
     let resolved = match parse_request(&state.config, uri.path(), uri.query()) {
         Ok(resolved) => resolved,
         Err(err) => {
-            let response =
-                error_response(state, taxonomy_status(err.status()), err.public_message());
+            let response = error_response(state, err.status(), err.public_message());
             return (response, Completion::new(err.outcome()));
         }
     };
@@ -278,7 +292,7 @@ async fn respond<'a>(
             }
             Ok(Err(err)) => {
                 if let Some(detail) = err.detail() {
-                    SourceErrorEvent::new(detail).emit();
+                    ErrorEvent::source(detail).emit();
                 }
             }
             Err(_elapsed) => return timeout_response(state, report),
@@ -308,10 +322,9 @@ async fn respond<'a>(
                 report.outcome = err.outcome();
                 report.upstream_status = err.upstream_status();
                 if let Some(detail) = err.detail() {
-                    SourceErrorEvent::new(detail).emit();
+                    ErrorEvent::source(detail).emit();
                 }
-                let response =
-                    error_response(state, taxonomy_status(err.status()), err.public_message());
+                let response = error_response(state, err.status(), err.public_message());
                 return (response, report);
             }
             Err(_elapsed) => return timeout_response(state, report),
@@ -336,17 +349,25 @@ async fn respond<'a>(
     let max_megapixels = state.config.max_source_megapixels;
     let source_bytes = fetched.bytes;
     let process = state.process.clone();
-    let derivation_ended = state.derivation_ended.clone();
+    let slot = DerivationSlot {
+        permit: Some(permit),
+        ended: state.derivation_ended.clone(),
+    };
     let join = tokio::task::spawn_blocking(move || {
-        let result = process(&source_bytes, &transform, max_megapixels);
-        drop(permit);
-        derivation_ended.notify_one();
-        result
+        let _slot = slot;
+        process(&source_bytes, &transform, max_megapixels)
     });
     let processed = match tokio::time::timeout_at(deadline, join).await {
+        // A JoinError's text can carry the panic payload; log only which
+        // way the task failed.
         Ok(joined) => joined.unwrap_or_else(|join_error| {
+            let how = if join_error.is_panic() {
+                "panicked"
+            } else {
+                "was cancelled"
+            };
             Err(ProcessError::Encode {
-                detail: format!("processing task failed: {join_error}"),
+                detail: format!("processing task {how}"),
             })
         }),
         Err(_elapsed) => return timeout_response(state, report),
@@ -356,8 +377,10 @@ async fn respond<'a>(
         Ok(bytes) => bytes,
         Err(err) => {
             report.outcome = err.outcome();
-            let response =
-                error_response(state, taxonomy_status(err.status()), err.public_message());
+            if let Some(detail) = err.detail() {
+                ErrorEvent::process(detail).emit();
+            }
+            let response = error_response(state, err.status(), err.public_message());
             return (response, report);
         }
     };
@@ -394,11 +417,6 @@ async fn drop_body(response: Response) -> Response {
         .headers
         .insert(header::CONTENT_LENGTH, HeaderValue::from(bytes.len()));
     Response::from_parts(parts, Body::empty())
-}
-
-/// Every status produced by the error taxonomy is a valid HTTP status.
-fn taxonomy_status(status: u16) -> StatusCode {
-    StatusCode::from_u16(status).expect("error taxonomy produces valid HTTP statuses")
 }
 
 fn security_headers(builder: Builder) -> Builder {
