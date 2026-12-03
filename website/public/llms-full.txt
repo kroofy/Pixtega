@@ -632,42 +632,49 @@ Source: https://github.com/kroofy/Pixtega/blob/main/README.md
 - **Rust**: the crate and binary are named `pixtega`
   (https://crates.io/crates/pixtega). Source:
   https://github.com/kroofy/Pixtega.
-- **JavaScript**: pure URL builders (`pixtegaUrl`, `pixtegaSrcSet`,
-  `pixtegaPicture`) for this service's URL contract live in the
-  repository's `js/` directory, published to npm from each release tag
-  as `pixtega` (https://www.npmjs.com/package/pixtega) and
-  `@pixtega/url` (https://www.npmjs.com/package/@pixtega/url) — the
-  scoped package is a thin re-export with the same API. Install with
-  `npm install pixtega` or `npm install @pixtega/url`.
+- **JavaScript**: there is no client package to install. Copy a URL
+  builder into your project (https://pixtega.com/docs/url-builder.html).
+  The npm packages `pixtega` and `@pixtega/url` are no longer updated;
+  their last release is 0.1.1.
 
-The client builds strings and never fetches. It rejects everything the
-server's fixed URL grammar rejects (segment encoding, transform shape), but
-it cannot know your server's configured width and quality allowlists. A URL this client accepts can still get a 400: a width
-or quality outside the allowlist, or an explicit quality equal to the
-format's default (omit `quality` to use the default).
+The short version below builds image URLs and `srcset` strings. Set the
+constants to match your server's configuration; the repository's tests
+check it against the full builder. It cannot know the server's width and
+quality allowlists, so a width or quality outside them, or a quality equal
+to the format's default, is a 400.
 
-```js
-import { pixtegaUrl, pixtegaSrcSet, pixtegaPicture } from "pixtega";
+```ts
+const BASE = "https://images.example.com"; // "" for same-origin URLs
+const PATH_PREFIX = "/images"; // the server's path_prefix
+const MOUNT = "public"; // a configured source mount
+const WIDTHS = [320, 640, 1280, 1920]; // the server's allowed_widths
 
-pixtegaUrl({
-  base: "https://images.example.com",
-  mount: "public",
-  path: "photos/example.6acca6c1.jpg", // decoded; also accepts ["photos", "example.6acca6c1.jpg"]
-  width: 1280,
-  format: "webp", // "webp" | "avif" | "jpeg"
-  quality: 85,    // optional; must be allowlisted and not the default
-  pathPrefix: "/images", // default
-});
-// => "https://images.example.com/images/public/photos/example.6acca6c1.jpg/w1280,q85.webp"
+type Format = "webp" | "avif" | "jpeg";
 
-pixtegaSrcSet({ base, mount, path, format: "webp", widths: [640, 1280] });
-// => ".../w640.webp 640w, .../w1280.webp 1280w"
+// Percent-encode one source path segment the only way the server accepts:
+// unreserved ASCII (A-Z a-z 0-9 - . _ ~) literal, every other byte as
+// uppercase %XX. encodeURIComponent also leaves ! ' ( ) * literal.
+function encodeSegment(segment: string): string {
+  return encodeURIComponent(segment).replace(
+    /[!'()*]/g,
+    (c) => "%" + c.charCodeAt(0).toString(16).toUpperCase(),
+  );
+}
 
-pixtegaPicture({ base, mount, path, widths: [640, 1280], formats: ["avif", "webp", "jpeg"] });
-// => { sources: [{ type: "image/avif", srcset }, ...],
-//      img: { src: ".../w1280.jpeg" } }
+// `path` is the decoded source path, e.g. "photos/example.6acca6c1.jpg".
+// Omit `quality` to use the format's default; spelling the default out is
+// a 400.
+export function imageUrl(path: string, width: number, format: Format, quality?: number): string {
+  const transform = `w${width}` + (quality === undefined ? "" : `,q${quality}`) + `.${format}`;
+  const encoded = path.split("/").map(encodeSegment).join("/");
+  return `${BASE}${PATH_PREFIX}/${MOUNT}/${encoded}/${transform}`;
+}
+
+export function imageSrcSet(path: string, format: Format, widths: readonly number[] = WIDTHS): string {
+  return widths.map((width) => `${imageUrl(path, width, format)} ${width}w`).join(", ");
+}
 ```
 
-`pixtegaPicture` lists `sources` in the order given (browsers pick the
-first supported type) and uses the last format for the fallback `img.src`,
-so put the most widely supported format last.
+For input validation and `<picture>` data (`pixtegaUrl`, `pixtegaSrcSet`,
+`pixtegaPicture`), copy the single dependency-free file
+https://github.com/kroofy/Pixtega/blob/main/js/pixtega/src/index.ts.

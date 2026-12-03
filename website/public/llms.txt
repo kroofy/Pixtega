@@ -6,7 +6,7 @@ The entire HTTP API is one endpoint, answering GET and HEAD (HEAD returns the GE
 `GET {base}{pathPrefix}/{mount}/{source-path}/w{width}[,q{quality}].{format}`.
 The default `pathPrefix` is `/images`. `format` is one of `webp`, `avif`, `jpeg` (no aliases). `{mount}` selects an operator-configured source — callers never pass a hostname, bucket, or directory. Width and quality must be in server-configured allowlists; omitting `q` uses the format's default, and spelling out the default is rejected so each derived image has exactly one URL. No query parameters are defined; any non-empty query string is a 400. Recommended: content-hashed source names that are never overwritten, served with `success_ttl_seconds = 31536000` and `success_immutable = true` (one year, immutable); otherwise the operator picks a shorter `success_ttl_seconds`. The service never upscales.
 
-The JavaScript client is pure URL builders for this contract: `pixtegaUrl`, `pixtegaSrcSet`, `pixtegaPicture`. It builds strings and never fetches.
+There is no client package: copy a URL builder into your project (https://pixtega.com/docs/url-builder.html). It builds strings and never fetches.
 
 Full documentation as one Markdown file: https://pixtega.com/llms-full.txt
 
@@ -16,6 +16,7 @@ Full documentation as one Markdown file: https://pixtega.com/llms-full.txt
 - [Getting started](https://pixtega.com/docs/getting-started.html): quick start with bundled fixtures, build dependencies (libvips), Docker
 - [Configuration](https://pixtega.com/docs/configuration.html): TOML schema, config precedence, limits and ranges, source transports, S3 credentials
 - [API reference](https://pixtega.com/docs/api.html): URL grammar, caching table, error taxonomy, response headers, observability
+- [URL builder](https://pixtega.com/docs/url-builder.html): a short function to copy for image URLs and srcset strings, and the full validating builder
 - [AWS Lambda](https://pixtega.com/docs/aws-lambda.html): Lambda container image with the Web Adapter, deployment outline, production exposure
 
 ## Code and packages
@@ -23,8 +24,7 @@ Full documentation as one Markdown file: https://pixtega.com/llms-full.txt
 - [GitHub repository](https://github.com/kroofy/Pixtega): source, issues, releases
 - [README](https://github.com/kroofy/Pixtega/blob/main/README.md): the reference for service behavior and operation
 - [pixtega on crates.io](https://crates.io/crates/pixtega): the Rust crate and binary
-- [pixtega on npm](https://www.npmjs.com/package/pixtega): JavaScript URL builders for the service's URL contract
-- [@pixtega/url on npm](https://www.npmjs.com/package/@pixtega/url): thin re-export of the `pixtega` npm package, same API, published from the same release tag
+- [js/pixtega/src/index.ts](https://github.com/kroofy/Pixtega/blob/main/js/pixtega/src/index.ts): the full JavaScript URL builder (`pixtegaUrl`, `pixtegaSrcSet`, `pixtegaPicture`), to copy; not published to npm
 
 ## Optional
 

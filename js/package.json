@@ -2,8 +2,7 @@
   "name": "pixtega-js-workspace",
   "private": true,
   "workspaces": [
-    "pixtega",
-    "url"
+    "pixtega"
   ],
   "scripts": {
     "test": "npm run test --workspaces"

@@ -327,17 +327,17 @@ your sources include AVIF, size memory for `max_concurrent_derivations`
 of the largest at once, or lower `max_avif_source_megapixels`.
 `scripts/bench/bench.sh` measures all of this for any image.
 
-## JavaScript client
+## Building URLs
 
-Pure URL builders (`pixtegaUrl`, `pixtegaSrcSet`, `pixtegaPicture`) for
-this service's URL contract live in [js/](js/), published to npm from
-each release tag as [`pixtega`](https://www.npmjs.com/package/pixtega)
-and [`@pixtega/url`](https://www.npmjs.com/package/@pixtega/url), a thin
-re-export with the same API:
-
-```bash
-npm install pixtega     # or: npm install @pixtega/url
-```
+There is no client package to install: copy a URL builder into your
+project. [The URL builder page](https://pixtega.com/docs/url-builder.html)
+has a short function to paste, checked against the full builder in
+[js/pixtega/examples/minimal.ts](js/pixtega/examples/minimal.ts). The full
+builder, with input validation and `<picture>` data (`pixtegaUrl`,
+`pixtegaSrcSet`, `pixtegaPicture`), is the single file
+[js/pixtega/src/index.ts](js/pixtega/src/index.ts). The npm packages
+`pixtega` and `@pixtega/url` are no longer updated; their last release is
+0.1.1.
 
 ## Observability
 

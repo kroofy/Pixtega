@@ -1,9 +1,9 @@
 # Release pipeline. Cutting a release:
 #
-#   1. set js/pixtega and js/url package.json to X.Y.Z on main
+#   1. set the version in Cargo.toml (and Cargo.lock) to X.Y.Z on main
 #   2. git tag vX.Y.Z && git push origin vX.Y.Z
 #
-# On a v* tag this workflow (stopping first if the versions do not match):
+# On a v* tag this workflow (stopping first if the version does not match):
 #   1. builds and pushes multi-arch (linux/amd64 + linux/arm64) OCI images
 #      to ghcr.io/kroofy/pixtega
 #        - Dockerfile, default target  -> X.Y.Z, X.Y, latest
@@ -15,27 +15,19 @@
 #      Ubuntu 26.04's own libvips, not the slimmer build in the images;
 #      the container image is the recommended distribution), packages it
 #      as a tarball with SHA256SUMS,
-#   3. publishes the npm packages from js/ — `pixtega` first, then its
-#      re-export `@pixtega/url` — via npm trusted publishing (OIDC, with
-#      provenance). The tag minus the leading v must equal both
-#      package.json versions, or the job fails before publishing. A
-#      workspace whose exact version is already on the registry is
-#      skipped instead of republished.
-#   4. creates a GitHub Release with auto-generated notes (no CHANGELOG in
+#   3. creates a GitHub Release with auto-generated notes (no CHANGELOG in
 #      this repo) and the tarball + checksums attached.
 #
 # workflow_dispatch is a rehearsal: it builds the images and the binary
-# and dry-runs the npm publish, but pushes no images, publishes no
-# packages, and creates no release.
+# but pushes no images and creates no release.
 #
-# Permissions and secrets: only the built-in GITHUB_TOKEN and a
-# short-lived OIDC id-token are used.
+# The JavaScript URL builders in js/ are not published: the docs ask users
+# to copy them (https://pixtega.com/docs/url-builder.html).
+#
+# Permissions and secrets: only the built-in GITHUB_TOKEN is used.
 #   - packages: write  (push to GHCR; the package inherits repo visibility,
 #     so images on a private repo stay private)
 #   - contents: write  (create the GitHub Release)
-#   - id-token: write  (npm trusted publishing — no NPM_TOKEN secret; the
-#     trusted publisher for both packages must point at this workflow
-#     file on npmjs.com, otherwise the npm job fails closed)
 # No extra repository secrets are required.
 
 name: Release
@@ -52,28 +44,24 @@ env:
   IMAGE: ghcr.io/kroofy/pixtega
 
 jobs:
-  # Runs first so a tag whose package.json versions were not bumped stops the
-  # release before any image is pushed, rather than leaving images without
-  # matching npm packages or a GitHub Release.
+  # Runs first so a tag whose Cargo.toml version was not bumped stops the
+  # release before any image is pushed.
   preflight:
-    name: tag matches package versions
+    name: tag matches crate version
     runs-on: ubuntu-26.04
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@v7
 
-      - name: Check tag matches package versions
+      - name: Check tag matches crate version
         if: github.event_name == 'push'
-        working-directory: js
         run: |
           TAG_VERSION="${GITHUB_REF_NAME#v}"
-          for PKG in pixtega url; do
-            PKG_VERSION="$(node -p "require('./${PKG}/package.json').version")"
-            if [ "${PKG_VERSION}" != "${TAG_VERSION}" ]; then
-              echo "js/${PKG} is ${PKG_VERSION} but the tag is v${TAG_VERSION}" >&2
-              exit 1
-            fi
-          done
+          CRATE_VERSION="$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)"
+          if [ "${CRATE_VERSION}" != "${TAG_VERSION}" ]; then
+            echo "Cargo.toml is ${CRATE_VERSION} but the tag is v${TAG_VERSION}" >&2
+            exit 1
+          fi
 
   binary:
     name: release binary + checksums
@@ -276,74 +264,9 @@ jobs:
           docker buildx imagetools inspect "${IMAGE}:${GITHUB_REF_NAME#v}"
           docker buildx imagetools inspect "${IMAGE}:${GITHUB_REF_NAME#v}-lambda"
 
-  npm:
-    name: npm packages
-    needs: preflight
-    runs-on: ubuntu-26.04
-    timeout-minutes: 15
-    permissions:
-      contents: read
-      id-token: write
-    defaults:
-      run:
-        working-directory: js
-    steps:
-      - uses: actions/checkout@v7
-
-      # No npm cache here on purpose: release builds should not trust a
-      # shared cache (the npm trusted-publishing docs say the same).
-      - uses: actions/setup-node@v7
-        with:
-          node-version: 22
-          registry-url: "https://registry.npmjs.org"
-
-      # Trusted publishing needs npm >= 11.5.1; Node 22 bundles npm 10.
-      - name: Update npm for trusted publishing
-        run: npm install -g npm@11
-
-      - run: npm ci
-
-      - run: npm test
-
-      - name: Pack and dry-run publish (rehearsal)
-        if: github.event_name != 'push'
-        run: |
-          npm pack --workspace pixtega --workspace @pixtega/url
-          npm publish --workspace pixtega --workspace @pixtega/url \
-            --access public --dry-run
-
-      # @pixtega/url depends on pixtega, so publish order matters.
-      #
-      # npm publish is not idempotent: republishing an existing version 403s.
-      # @pixtega/url@0.1.1 was published outside CI to create the package so
-      # a trusted publisher could be attached, so each publish first asks the
-      # registry whether this exact name@version already exists and skips if
-      # it does.
-      - name: Publish pixtega
-        if: github.event_name == 'push'
-        run: |
-          VERSION="${GITHUB_REF_NAME#v}"
-          if [ "$(npm view "pixtega@${VERSION}" version \
-                --registry=https://registry.npmjs.org 2>/dev/null)" = "${VERSION}" ]; then
-            echo "pixtega@${VERSION} is already on npm, skipping"
-          else
-            npm publish --workspace pixtega --access public --provenance
-          fi
-
-      - name: Publish @pixtega/url
-        if: github.event_name == 'push'
-        run: |
-          VERSION="${GITHUB_REF_NAME#v}"
-          if [ "$(npm view "@pixtega/url@${VERSION}" version \
-                --registry=https://registry.npmjs.org 2>/dev/null)" = "${VERSION}" ]; then
-            echo "@pixtega/url@${VERSION} is already on npm, skipping"
-          else
-            npm publish --workspace @pixtega/url --access public --provenance
-          fi
-
   release:
     name: GitHub Release
-    needs: [binary, manifest, npm]
+    needs: [binary, manifest]
     if: github.event_name == 'push'
     runs-on: ubuntu-26.04
     timeout-minutes: 15
@@ -369,11 +292,6 @@ jobs:
 
             - `ghcr.io/kroofy/pixtega:${{ env.VERSION }}` (also `latest`)
             - `ghcr.io/kroofy/pixtega:${{ env.VERSION }}-lambda` (also `lambda`) — AWS Lambda Web Adapter baked in
-
-            npm packages (published from this tag):
-
-            - [`pixtega@${{ env.VERSION }}`](https://www.npmjs.com/package/pixtega)
-            - [`@pixtega/url@${{ env.VERSION }}`](https://www.npmjs.com/package/@pixtega/url)
 
             The attached binary is x86_64-only, dynamically linked against
             Ubuntu 26.04 libvips (`libvips42t64` + `libheif-plugin-aomenc`);

@@ -1,7 +1,8 @@
 {
   "name": "pixtega",
   "version": "0.2.1",
-  "description": "URL builders for Pixtega, the on-demand image derivation service. Pure string helpers: pixtegaUrl, pixtegaSrcSet, pixtegaPicture.",
+  "private": true,
+  "description": "Reference URL builders for Pixtega (pixtegaUrl, pixtegaSrcSet, pixtegaPicture). Not published to npm: copy src/index.ts, or the shorter examples/minimal.ts, into your project.",
   "license": "MIT",
   "type": "module",
   "sideEffects": false,
