@@ -1,0 +1,156 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>URL builder — Pixtega</title>
+  <meta name="description" content="Build Pixtega image URLs, srcset strings, and picture elements with a short function you copy into your project.">
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Crect x='2' y='2' width='20' height='20' rx='5' fill='%234338ca'/%3E%3Ccircle cx='9' cy='9' r='2.2' fill='white'/%3E%3Cpath d='M4.5 17.5l4.5-5 3.5 4 3-3.5 4 4.5z' fill='white'/%3E%3C/svg%3E">
+  <link rel="stylesheet" href="/styles.css">
+</head>
+<body>
+<header class="site">
+  <div class="inner">
+    <a class="brand" href="/">
+      <svg width="20" height="20" viewBox="0 0 24 24" fill="none" aria-hidden="true"><rect x="2" y="2" width="20" height="20" rx="5" fill="currentColor"/><circle cx="9" cy="9" r="2.2" fill="var(--bg)"/><path d="M4.5 17.5l4.5-5 3.5 4 3-3.5 4 4.5z" fill="var(--bg)"/></svg>
+      Pixtega
+    </a>
+    <nav>
+      <a href="/docs/getting-started.html" aria-current="true">Docs</a>
+      <a href="https://github.com/kroofy/Pixtega">GitHub</a>
+    </nav>
+  </div>
+</header>
+
+<div class="layout">
+  <aside class="sidebar">
+    <nav aria-label="Documentation">
+      <span class="sidebar-title">Documentation</span>
+      <a href="/docs/getting-started.html">Getting started</a>
+      <a href="/docs/configuration.html">Configuration</a>
+      <a href="/docs/api.html">API reference</a>
+      <a href="/docs/url-builder.html" aria-current="page">URL builder</a>
+      <a href="/docs/aws-lambda.html">AWS Lambda</a>
+    </nav>
+  </aside>
+
+  <main>
+    <h1>URL builder</h1>
+    <p class="lead">
+      Pixtega URLs follow a small, fixed grammar, so there is no client
+      package to install. Copy the function below into your project and set
+      its constants to match your server's configuration. It builds strings
+      and never fetches.
+    </p>
+
+    <h2 id="copy-this">Copy this<a class="anchor" href="#copy-this" aria-label="Link to this section">#</a></h2>
+    <p>
+      TypeScript; drop the type annotations for plain JavaScript. The
+      repository's test suite checks that it builds exactly the URLs the
+      full reference builder does, including the percent-encoding the
+      server requires.
+    </p>
+    <pre><code>const BASE = "https://images.example.com"; // "" for same-origin URLs
+const PATH_PREFIX = "/images"; // the server's path_prefix
+const MOUNT = "public"; // a configured source mount
+const WIDTHS = [320, 640, 1280, 1920]; // the server's allowed_widths
+
+type Format = "webp" | "avif" | "jpeg";
+
+// Percent-encode one source path segment the only way the server accepts:
+// unreserved ASCII (A-Z a-z 0-9 - . _ ~) literal, every other byte as
+// uppercase %XX. encodeURIComponent also leaves ! ' ( ) * literal.
+function encodeSegment(segment: string): string {
+  return encodeURIComponent(segment).replace(
+    /[!'()*]/g,
+    (c) =&gt; "%" + c.charCodeAt(0).toString(16).toUpperCase(),
+  );
+}
+
+// `path` is the decoded source path, e.g. "photos/example.6acca6c1.jpg".
+// Omit `quality` to use the format's default; spelling the default out is
+// a 400.
+export function imageUrl(path: string, width: number, format: Format, quality?: number): string {
+  const transform = `w${width}` + (quality === undefined ? "" : `,q${quality}`) + `.${format}`;
+  const encoded = path.split("/").map(encodeSegment).join("/");
+  return `${BASE}${PATH_PREFIX}/${MOUNT}/${encoded}/${transform}`;
+}
+
+export function imageSrcSet(path: string, format: Format, widths: readonly number[] = WIDTHS): string {
+  return widths.map((width) =&gt; `${imageUrl(path, width, format)} ${width}w`).join(", ");
+}</code></pre>
+    <p>
+      The constants mirror the server's <code>path_prefix</code>, a source
+      <code>mount</code>, and <code>allowed_widths</code>
+      (see <a href="/docs/configuration.html">Configuration</a>). The
+      function cannot see the server's allowlists, so a width or quality
+      outside them, or a quality equal to the format's default, is a 400
+      from the server.
+    </p>
+
+    <h2 id="usage">Usage<a class="anchor" href="#usage" aria-label="Link to this section">#</a></h2>
+    <pre><code>imageUrl("photos/example.6acca6c1.jpg", 1280, "webp");
+// =&gt; "https://images.example.com/images/public/photos/example.6acca6c1.jpg/w1280.webp"
+
+imageUrl("photos/example.6acca6c1.jpg", 640, "jpeg", 70);
+// =&gt; ".../photos/example.6acca6c1.jpg/w640,q70.jpeg"
+
+imageSrcSet("photos/example.6acca6c1.jpg", "webp");
+// =&gt; ".../w320.webp 320w, .../w640.webp 640w, .../w1280.webp 1280w, .../w1920.webp 1920w"</code></pre>
+    <p>A responsive image with modern formats first and a JPEG fallback:</p>
+    <pre><code>&lt;picture&gt;
+  &lt;source type="image/avif" srcset="${imageSrcSet(path, "avif")}" sizes="(max-width: 640px) 100vw, 640px"&gt;
+  &lt;source type="image/webp" srcset="${imageSrcSet(path, "webp")}" sizes="(max-width: 640px) 100vw, 640px"&gt;
+  &lt;img src="${imageUrl(path, 1280, "jpeg")}" alt="…" width="1280" height="640"&gt;
+&lt;/picture&gt;</code></pre>
+    <p>
+      Pass <code>sizes</code> with every <code>srcset</code>: without it a
+      browser assumes the image spans the whole viewport and downloads a
+      larger width than it needs.
+    </p>
+
+    <h2 id="full-builder">The full builder<a class="anchor" href="#full-builder" aria-label="Link to this section">#</a></h2>
+    <p>
+      For a builder that also validates its input (mount names, dot
+      segments, control characters, width and quality ranges) and builds
+      <code>&lt;picture&gt;</code> data, copy
+      <a href="https://github.com/kroofy/Pixtega/blob/main/js/pixtega/src/index.ts"><code>js/pixtega/src/index.ts</code></a>
+      from the repository: one dependency-free file exporting
+      <code>pixtegaUrl</code>, <code>pixtegaSrcSet</code>, and
+      <code>pixtegaPicture</code>.
+    </p>
+    <div class="callout">
+      The npm packages <code>pixtega</code> and <code>@pixtega/url</code> are
+      no longer updated; their last release is 0.1.1. The URL grammar in the
+      <a href="/docs/api.html#url-grammar">API reference</a> is the
+      contract either way.
+    </div>
+
+    <nav class="pager" aria-label="Docs pages">
+      <a href="/docs/api.html">
+        <span class="pager-label">Previous</span>
+        <span class="pager-title">API reference</span>
+      </a>
+      <a class="next" href="/docs/aws-lambda.html">
+        <span class="pager-label">Next</span>
+        <span class="pager-title">AWS Lambda</span>
+      </a>
+    </nav>
+  </main>
+</div>
+
+<footer class="site">
+  <div class="inner">
+    <span>Pixtega is MIT licensed</span>
+    <nav>
+      <a href="/docs/getting-started.html">Getting started</a>
+      <a href="/docs/configuration.html">Configuration</a>
+      <a href="/docs/api.html">API</a>
+      <a href="/docs/url-builder.html">URL builder</a>
+      <a href="/docs/aws-lambda.html">AWS Lambda</a>
+      <a href="https://github.com/kroofy/Pixtega">GitHub</a>
+    </nav>
+  </div>
+</footer>
+</body>
+</html>

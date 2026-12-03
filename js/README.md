@@ -1,64 +1,30 @@
-# Pixtega JavaScript client
+# Pixtega URL builders
 
-Pure URL builders for [Pixtega](https://github.com/kroofy/Pixtega), the
-on-demand image derivation service. Two packages, one implementation:
+Reference JavaScript URL builders for
+[Pixtega](https://github.com/kroofy/Pixtega), the on-demand image
+derivation service. They are not published to npm: copy one into your
+project instead (see [the URL builder docs](https://pixtega.com/docs/url-builder.html)).
 
-- [`pixtega`](pixtega/) — the implementation.
-- [`@pixtega/url`](url/) — a thin re-export of `pixtega`, so the scoped
-  namespace resolves to the same API. Install whichever name you prefer.
+- [`pixtega/src/index.ts`](pixtega/src/index.ts) — the full builder:
+  `pixtegaUrl`, `pixtegaSrcSet`, `pixtegaPicture`, with input validation.
+- [`pixtega/examples/minimal.ts`](pixtega/examples/minimal.ts) — a short
+  version for one mount, embedded in the docs. The tests check it builds
+  exactly the same URLs as the full builder.
 
-Both names are published to npm from each `v*` release tag of this
-repository (see [docs/ci.md](../docs/ci.md)), straight from the
-TypeScript source below — no separate build.
+Both build strings and never fetch. They cannot know your server's width
+and quality allowlists, so a URL they build can still get a 400: a width or
+quality outside the allowlist, or an explicit quality equal to the format's
+default (omit `quality` to use the default).
 
-```bash
-npm install pixtega
-# or
-npm install @pixtega/url
-```
-
-The client builds strings and never fetches. It rejects everything the
-server's fixed URL grammar rejects (segment encoding, transform shape),
-but it cannot know your server's configured
-width and quality allowlists. A URL this client accepts can still get a
-400: a width or quality outside the allowlist, or an explicit quality
-equal to the format's default (omit `quality` to use the default).
-
-## API
-
-```js
-import { pixtegaUrl, pixtegaSrcSet, pixtegaPicture } from "pixtega";
-
-pixtegaUrl({
-  base: "https://images.example.com",
-  mount: "public",
-  path: "photos/example.6acca6c1.jpg", // decoded; also accepts ["photos", "example.6acca6c1.jpg"]
-  width: 1280,
-  format: "webp", // "webp" | "avif" | "jpeg"
-  quality: 85,    // optional; must be allowlisted and not the default
-  pathPrefix: "/images", // default
-});
-// => "https://images.example.com/images/public/photos/example.6acca6c1.jpg/w1280,q85.webp"
-
-pixtegaSrcSet({ base, mount, path, format: "webp", widths: [640, 1280] });
-// => ".../w640.webp 640w, .../w1280.webp 1280w"
-
-pixtegaPicture({ base, mount, path, widths: [640, 1280], formats: ["avif", "webp", "jpeg"] });
-// => { sources: [{ type: "image/avif", srcset }, ...],
-//      img: { src: ".../w1280.jpeg" } }
-```
-
-`pixtegaPicture` lists `sources` in the order given (browsers pick the
-first supported type) and uses the last format for the fallback `img.src`,
-so put the most widely supported format last.
+The npm packages `pixtega` and `@pixtega/url` are no longer updated; their
+last release is 0.1.1.
 
 ## Development
 
-The packages ship TypeScript source. Types are the `.ts` files. Node 22.6+
-strips types on import; bundlers compile them as usual. No build step.
+TypeScript source, no build step. Node 22.6+ strips types on import.
 
 ```bash
 cd js
-npm install   # workspace: links @pixtega/url against the local pixtega
+npm install
 npm test
 ```

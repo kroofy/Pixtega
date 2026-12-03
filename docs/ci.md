@@ -1,8 +1,7 @@
 # CI, mutation score, and releases
 
 Four GitHub Actions workflows. CI, Mutants, and Release use only the
-built-in `GITHUB_TOKEN` (Release additionally mints a short-lived OIDC
-id-token for npm trusted publishing — still no stored secret). Website
+built-in `GITHUB_TOKEN`. Website
 deploy also needs two repo secrets (`CLOUDFLARE_API_TOKEN`,
 `CLOUDFLARE_ACCOUNT_ID`).
 
@@ -118,15 +117,16 @@ as long as it fits.
 
 ## Releases (`.github/workflows/release.yml`)
 
-Cut a release by setting the version in `js/pixtega/package.json` and
-`js/url/package.json` to `X.Y.Z` on `main`, then pushing a semver tag:
+Cut a release by setting the version in `Cargo.toml` (and `Cargo.lock`,
+via `cargo update -p pixtega`) to `X.Y.Z` on `main`, then pushing a
+semver tag:
 
 ```bash
 git tag vX.Y.Z && git push origin vX.Y.Z
 ```
 
 A `preflight` job stops the release before anything is pushed if the tag
-does not match both versions. The workflow then:
+does not match the `Cargo.toml` version. The workflow then:
 
 1. Builds and pushes multi-arch OCI images (linux/amd64 + linux/arm64) to
    `ghcr.io/kroofy/pixtega`:
@@ -143,34 +143,23 @@ does not match both versions. The workflow then:
    against Ubuntu 26.04's own libvips (`libvips42t64` +
    `libheif-plugin-aomenc` at runtime), not the slimmer build the images
    carry; the container image is the recommended distribution.
-3. Publishes the npm packages from [js/](../js/) — `pixtega` first, then
-   its re-export `@pixtega/url` — straight from the TypeScript source in
-   the repository (`npm pack` of the workspaces; no dist build). Before
-   each publish the job asks
-   <https://registry.npmjs.org> whether that exact `name@version` already
-   exists; if so, that workspace is skipped (`npm publish` is not
-   idempotent — republishing 403s), so a partially published tag can be
-   re-run safely. Authentication is npm
-   [trusted publishing](https://docs.npmjs.com/trusted-publishers/)
-   (OIDC, with provenance): no `NPM_TOKEN` secret exists, and the trusted
-   publisher for both packages must point at `release.yml` on npmjs.com —
-   until it does, the npm job fails closed.
-4. Creates a GitHub Release with auto-generated notes (the repo keeps no
+3. Creates a GitHub Release with auto-generated notes (the repo keeps no
    CHANGELOG; notes come from merged PRs/commits since the previous tag)
    and the tarball + checksums attached.
 
 Running the workflow manually (`workflow_dispatch`) is a rehearsal: it
-builds the images and the binary and dry-runs the npm publish
-(`npm pack` + `npm publish --dry-run`), but pushes no images, publishes
-no packages, and creates no release.
+builds the images and the binary, but pushes no images and creates no
+release.
+
+Nothing is published to npm. The JavaScript URL builders in
+[js/](../js/) are reference code that the docs ask users to copy; the
+`pixtega` and `@pixtega/url` packages stay at 0.1.1.
 
 Permissions (declared per job in the workflow):
 
 - `packages: write` — push to GHCR. The GHCR package inherits repository
   visibility, so images on a private repo stay private.
 - `contents: write` — create the GitHub Release.
-- `id-token: write` — mint the short-lived OIDC token for npm trusted
-  publishing (npm-job only).
 
 Everything is MIT ([LICENSE](../LICENSE)); release artifacts bundle
 `LICENSE` and `THIRD_PARTY_NOTICES.md`.

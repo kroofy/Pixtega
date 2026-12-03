@@ -1,20 +1,19 @@
 # pixtega
 
-URL builders for [Pixtega](https://github.com/kroofy/Pixtega), the
-on-demand image derivation service. Pure string helpers; no fetching, no
-dependencies. Also published, from the same release tag, as
-[`@pixtega/url`](https://www.npmjs.com/package/@pixtega/url), which
-re-exports this package unchanged.
+Reference URL builders for [Pixtega](https://github.com/kroofy/Pixtega),
+the on-demand image derivation service. Pure string helpers; no fetching,
+no dependencies.
 
-```bash
-npm install pixtega
-```
+**Not published to npm.** Copy [`src/index.ts`](src/index.ts) into your
+project, or the shorter [`examples/minimal.ts`](examples/minimal.ts) (see
+[the URL builder docs](https://pixtega.com/docs/url-builder.html)). The npm
+packages `pixtega` and `@pixtega/url` stay at 0.1.1.
 
-The package is TypeScript source. Node 22.6+ strips types on import;
-bundlers compile it as usual.
+The file is TypeScript. Node 22.6+ strips types on import; bundlers
+compile it as usual.
 
 ```js
-import { pixtegaUrl, pixtegaSrcSet, pixtegaPicture } from "pixtega";
+import { pixtegaUrl, pixtegaSrcSet, pixtegaPicture } from "./pixtega";
 
 pixtegaUrl({
   base: "https://images.example.com",
