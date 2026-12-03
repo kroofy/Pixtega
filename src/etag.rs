@@ -1,14 +1,21 @@
 //! Derived-image validators.
 //!
 //! A derived ETag is the upstream object identity plus the resolved
-//! Transform plus a compile-time generation. Weak upstream validators stay
-//! weak on the way out. There is no `Last-Modified`.
+//! Transform plus a compile-time generation. It is always weak: the same
+//! source and Transform give the same picture, but not the same bytes
+//! across libvips builds, so a strong tag would promise more than the
+//! service can keep. There is no `Last-Modified`.
 
 use crate::types::{ObjectIdentity, Transform};
 
-/// Bump when encoder output can change for the same source bytes and
-/// Transform, so a revalidation cannot 304 yesterday's pixels.
-pub const DERIVATION_GENERATION: u32 = 1;
+/// Bump when caches should pick up new output for the same source bytes
+/// and Transform: a revalidation then no longer matches, so it is answered
+/// with a fresh derivation instead of a 304. Not needed for byte changes
+/// that leave the picture the same (a libvips upgrade); the weak tag
+/// already allows those.
+///
+/// 2: AVIF output from effort 3 (#71).
+pub const DERIVATION_GENERATION: u32 = 2;
 
 /// An ETag value ready for the `ETag` response header (`W/"…"` or `"…"`).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -38,12 +45,7 @@ pub fn derived_etag(identity: &ObjectIdentity, transform: &Transform) -> Derived
         quality = transform.quality,
         validator = percent_encode(&identity.validator),
     );
-    let quoted = format!("\"{opaque}\"");
-    DerivedETag(if identity.weak {
-        format!("W/{quoted}")
-    } else {
-        quoted
-    })
+    DerivedETag(format!("W/\"{opaque}\""))
 }
 
 /// Parse one upstream `ETag` header into an identity. Empty or unparseable

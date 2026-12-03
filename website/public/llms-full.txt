@@ -205,6 +205,10 @@ allowed_widths = [320, 640, 1280, 1920]
 max_download_bytes = 52428800
 # Decode-bomb guard, checked from header metadata before decoding.
 max_source_megapixels = 100
+# AVIF sources decode whole whatever the output width, at about 20 MB per
+# megapixel (twice that with transparency), so they get their own limit.
+# Optional; at most max_source_megapixels, which is also the default.
+max_avif_source_megapixels = 25
 # One timeout over the whole source exchange.
 download_timeout_ms = 10000
 # Whole-request deadline. Waiting for a max_concurrent_derivations
@@ -223,6 +227,10 @@ max_concurrent_derivations = 8
 # success_immutable = false and choose a shorter lifetime.
 success_ttl_seconds = 31536000
 success_immutable = true
+# How long a CDN keeps a 200 before revalidating, while browsers keep
+# success_ttl_seconds. Added to 200s and 304s as s-maxage. Optional; at
+# most success_ttl_seconds.
+success_shared_ttl_seconds = 86400
 # Cache lifetime of 404 responses.
 not_found_ttl_seconds = 60
 
@@ -270,12 +278,14 @@ region = "us-east-1"
 | `allowed_widths` | each in 1..=16384 | the closed Width Allowlist |
 | `max_download_bytes` | 1..=104857600 | source size cap, enforced on the advertised length and again while streaming |
 | `max_source_megapixels` | 1..=500 | decode-bomb guard, checked from header metadata before decoding |
+| `max_avif_source_megapixels` | 1..=`max_source_megapixels` | the same guard for AVIF sources, which decode whole at about 20 MB per megapixel (optional, defaults to `max_source_megapixels`) |
 | `download_timeout_ms` | 1..=60000 | one timeout over the whole source exchange; never larger than `request_timeout_ms` |
 | `request_timeout_ms` | 1..=300000 | whole-request deadline (optional, default 9000); permit wait, fetch, and processing spend from this one budget, expiry is a non-cacheable 504 |
 | `max_redirects` | 0..=10 | HTTP(S) redirect bound (same origin, same base path only) |
 | `max_concurrent_derivations` | 1..=64 | process-wide fetch+process permits |
 | `success_ttl_seconds` | 1..=31536000 | cache lifetime of 200s; one year is recommended with content-hashed source names |
 | `success_immutable` | `true` \| `false` | add `immutable` to 200s (optional, default `false`); only for source paths that are never overwritten |
+| `success_shared_ttl_seconds` | 1..=`success_ttl_seconds` | add `s-maxage` to 200s and 304s: how long a CDN keeps them before revalidating, while browsers keep `success_ttl_seconds` (optional, default: left out) |
 | `not_found_ttl_seconds` | 1..=3600 | cache lifetime of 404s |
 
 `request_timeout_ms` is the deadline for answering one request: waiting for
@@ -384,7 +394,7 @@ keeps its original dimensions.
 
 | Response | Cache-Control |
 | --- | --- |
-| 200 | `public, max-age={success_ttl_seconds}`, plus `, immutable` when `success_immutable = true` |
+| 200 | `public, max-age={success_ttl_seconds}`, plus `, s-maxage={success_shared_ttl_seconds}` when that is set and `, immutable` when `success_immutable = true` |
 | 304 | same policy the matching 200 would have used |
 | 404 | `public, max-age={not_found_ttl_seconds}` |
 | every other error | `no-store` |
@@ -412,12 +422,36 @@ set `success_immutable = true` for paths that can change.
 
 A 200 carries an `ETag` when the Source exposed an object identity (S3
 `ETag`/`VersionId`, HTTP `ETag`, or filesystem mtime+size+key). The tag
-is that identity plus the resolved Transform. Weak upstream tags stay
-weak; filesystem identity is always weak. A caller (or CDN) that sends
-`If-None-Match` gets `304 Not Modified` when the identity still matches,
-without a source-body fetch or encode. A HEAD the origin refuses (other
-than timeout) is ignored and the service fetches instead. No identity,
-or a mismatch, is a normal 200. There is no `Last-Modified`.
+is that identity plus the resolved Transform plus a derivation
+generation, and it is always weak (`W/"…"`): the same source and
+Transform give the same picture, but not necessarily the same bytes
+across libvips builds. A caller (or CDN) that sends `If-None-Match` gets
+`304 Not Modified` when the tag still matches, without a source-body
+fetch or encode. A HEAD the origin refuses (other than timeout) is
+ignored and the service fetches instead. No identity, or a mismatch, is
+a normal 200. There is no `Last-Modified`. The generation changes only
+when caches should pick up new output for unchanged sources.
+
+#### Behind a CDN
+
+Browsers and the CDN can keep a 200 for different lifetimes. Keep the
+year-long `immutable` policy above for browsers and give the CDN about a
+day with `success_shared_ttl_seconds = 86400`, sent as `s-maxage`, which
+browsers ignore. CloudFront's cache policy **Maximum TTL** must not be
+lower (its one-year default is fine). Each day a requested image is
+revalidated with `If-None-Match`, which costs a metadata lookup at the
+source (a 304) unless the source or the generation changed. A new
+release's output therefore reaches the CDN within a day without
+invalidations; browsers that already hold an image keep it until their
+own lifetime ends. To replace everything at the CDN at once, invalidate
+`/*`.
+
+Also recommended in front of the service:
+
+- **Origin Shield**, so concurrent misses for the same image from many
+  edge locations reach the service once.
+- **An AWS WAF rate-based rule** on the distribution. The service cannot
+  tell clients apart behind CloudFront; the edge can.
 
 ### Errors
 
@@ -429,7 +463,7 @@ Errors are JSON: `{ "error": "message" }`.
 | 404 | the source answered authoritatively that the object is absent |
 | 405 | method other than GET or HEAD |
 | 500 | flatten/encode failed after a valid source was accepted |
-| 502 | source answered without a usable object: permission denied, unexpected upstream status, oversized content, undecodable or unsupported image bytes |
+| 502 | source answered without a usable object: permission denied, unexpected upstream status, oversized content (including an output taller or wider than the encoder accepts: 16383 px for WebP, 16384 for AVIF, 65500 for JPEG), undecodable or unsupported image bytes |
 | 504 | fetching the source timed out, or the whole request exceeded `request_timeout_ms` |
 
 Permission denial is always 502, never 404, so a misconfigured bucket
@@ -453,8 +487,18 @@ stdout, with status, a stable outcome from a closed set (`success`,
 `rejected_request`, `not_found`, `timeout`, `source_too_large`,
 `source_unavailable`, `undecodable_source`, `flatten_failed`,
 `encode_failed`), mount, output width/format, upstream status, byte counts,
-and elapsed milliseconds. Response bodies, credentials, and query strings are
-never logged.
+elapsed milliseconds, and a `request_id`. It also says where the time
+went: `identify_ms` (the `If-None-Match` lookup), `wait_ms` (waiting for a
+derivation permit), `fetch_ms`, and `process_ms`, each present only when
+that stage ran, and for a timeout, `timeout_phase` (`identify`, `queue`,
+`fetch`, or `process`). The `request_id` is the caller's `X-Request-Id`,
+else CloudFront's `X-Amz-Cf-Id`, else generated. A source failure with an
+internal `detail` also emits a separate
+`{"event":"source_error","level":"warn","request_id":"...","detail":"..."}`
+line immediately before `request_completed`, and a processing failure
+emits `{"event":"process_error","level":"error","request_id":"...","detail":"..."}`
+the same way. `detail` never appears in the client JSON body. Response
+bodies, credentials, and query strings are never logged.
 
 Path validation and adapter behavior are covered further in the README
 (https://github.com/kroofy/Pixtega/blob/main/README.md) and pinned down by
@@ -546,7 +590,11 @@ for it), switch the Function URL to `--auth-type AWS_IAM` with a CloudFront
 Origin Access Control (OAC) for Lambda Function URLs so only the
 distribution can invoke the function, and remove both public `NONE`
 resource-policy statements: `lambda:InvokeFunctionUrl` and the scoped
-`lambda:InvokeFunction` (`--invoked-via-function-url`). Details in
+`lambda:InvokeFunction` (`--invoked-via-function-url`). Keep the cache
+policy's Maximum TTL at least `success_shared_ttl_seconds`, enable Origin
+Shield and an AWS WAF rate-based rule (see "Behind a CDN"), and set
+reserved concurrency on the function: each instance derives one image at a
+time, so that is the service's overall derivation limit. Details in
 https://github.com/kroofy/Pixtega/blob/main/deploy/lambda/README.md.
 
 ### Caveats

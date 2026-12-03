@@ -77,6 +77,10 @@ allowed_widths = [320, 640, 1280, 1920]
 max_download_bytes = 52428800
 # Decode-bomb guard, checked from header metadata before decoding.
 max_source_megapixels = 100
+# AVIF sources decode whole whatever the output width, at about 20 MB per
+# megapixel (twice that with transparency), so they get their own limit.
+# Optional; at most max_source_megapixels, which is also the default.
+max_avif_source_megapixels = 25
 # One timeout over the whole source exchange.
 download_timeout_ms = 10000
 # Whole-request deadline. Waiting for a max_concurrent_derivations
@@ -95,6 +99,10 @@ max_concurrent_derivations = 8
 # success_immutable = false and choose a shorter lifetime.
 success_ttl_seconds = 31536000
 success_immutable = true
+# How long a CDN keeps a 200 before revalidating, while browsers keep
+# success_ttl_seconds. Added to 200s and 304s as s-maxage. Optional; at
+# most success_ttl_seconds.
+success_shared_ttl_seconds = 86400
 # Cache lifetime of 404 responses.
 not_found_ttl_seconds = 60
 
@@ -143,12 +151,14 @@ region = "us-east-1"</code></pre>
         <tr><td><code>allowed_widths</code></td><td>each in 1..=16384</td><td>the closed Width Allowlist</td></tr>
         <tr><td><code>max_download_bytes</code></td><td>1..=104857600</td><td>source size cap, enforced on the advertised length and again while streaming</td></tr>
         <tr><td><code>max_source_megapixels</code></td><td>1..=500</td><td>decode-bomb guard, checked from header metadata before decoding</td></tr>
+        <tr><td><code>max_avif_source_megapixels</code></td><td>1..=<code>max_source_megapixels</code></td><td>the same guard for AVIF sources, which decode whole at about 20 MB per megapixel (optional, defaults to <code>max_source_megapixels</code>)</td></tr>
         <tr><td><code>download_timeout_ms</code></td><td>1..=60000</td><td>one timeout over the whole source exchange; never larger than <code>request_timeout_ms</code></td></tr>
         <tr><td><code>request_timeout_ms</code></td><td>1..=300000</td><td>whole-request deadline (optional, default 9000); permit wait, fetch, and processing spend from this one budget, expiry is a non-cacheable 504</td></tr>
         <tr><td><code>max_redirects</code></td><td>0..=10</td><td>HTTP(S) redirect bound (same origin, same base path only)</td></tr>
         <tr><td><code>max_concurrent_derivations</code></td><td>1..=64</td><td>process-wide fetch+process permits</td></tr>
         <tr><td><code>success_ttl_seconds</code></td><td>1..=31536000</td><td>cache lifetime of 200s; one year is recommended with content-hashed source names (see <a href="/docs/api.html#caching">Caching</a>)</td></tr>
         <tr><td><code>success_immutable</code></td><td><code>true</code> | <code>false</code></td><td>add <code>immutable</code> to 200s (optional, default <code>false</code>); only for source paths that are never overwritten</td></tr>
+        <tr><td><code>success_shared_ttl_seconds</code></td><td>1..=<code>success_ttl_seconds</code></td><td>add <code>s-maxage</code> to 200s and 304s: how long a CDN keeps them before revalidating, while browsers keep <code>success_ttl_seconds</code> (optional, default: left out)</td></tr>
         <tr><td><code>not_found_ttl_seconds</code></td><td>1..=3600</td><td>cache lifetime of 404s</td></tr>
       </tbody>
     </table>

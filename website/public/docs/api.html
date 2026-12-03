@@ -89,7 +89,7 @@
         <tr><th>Response</th><th>Cache-Control</th></tr>
       </thead>
       <tbody>
-        <tr><td>200</td><td><code>public, max-age={success_ttl_seconds}</code>, plus <code>, immutable</code> when <code>success_immutable = true</code></td></tr>
+        <tr><td>200</td><td><code>public, max-age={success_ttl_seconds}</code>, plus <code>, s-maxage={success_shared_ttl_seconds}</code> when that is set and <code>, immutable</code> when <code>success_immutable = true</code></td></tr>
         <tr><td>304</td><td>same policy the matching 200 would have used</td></tr>
         <tr><td>404</td><td><code>public, max-age={not_found_ttl_seconds}</code></td></tr>
         <tr><td>every other error</td><td><code>no-store</code></td></tr>
@@ -118,6 +118,31 @@ success_immutable = true</code></pre>
       <code>success_immutable = true</code> for paths that can change.
     </p>
 
+    <h3 id="behind-a-cdn">Behind a CDN</h3>
+    <p>
+      Browsers and the CDN can keep a 200 for different lifetimes. Keep the
+      year-long <code>immutable</code> policy above for browsers and give
+      the CDN about a day with
+      <code>success_shared_ttl_seconds = 86400</code>, sent as
+      <code>s-maxage</code>, which browsers ignore. CloudFront's cache
+      policy <strong>Maximum TTL</strong> must not be lower (its one-year
+      default is fine). Each day a requested
+      image is revalidated with <code>If-None-Match</code>, which costs a
+      metadata lookup at the source (a 304) unless the source or the
+      derivation generation changed. A new release's output therefore
+      reaches the CDN within a day without invalidations; browsers that
+      already hold an image keep it until their own lifetime ends. To
+      replace everything at the CDN at once, invalidate <code>/*</code>.
+    </p>
+    <p>Also recommended in front of the service:</p>
+    <ul>
+      <li><strong>Origin Shield</strong>, so concurrent misses for the same
+        image from many edge locations reach the service once.</li>
+      <li><strong>An AWS WAF rate-based rule</strong> on the distribution.
+        The service cannot tell clients apart behind CloudFront; the edge
+        can.</li>
+    </ul>
+
     <h2 id="errors">Errors<a class="anchor" href="#errors" aria-label="Link to this section">#</a></h2>
     <p>Errors are JSON: <code>{ "error": "message" }</code>.</p>
     <table>
@@ -129,7 +154,7 @@ success_immutable = true</code></pre>
         <tr><td>404</td><td>the source answered authoritatively that the object is absent</td></tr>
         <tr><td>405</td><td>method other than GET or HEAD</td></tr>
         <tr><td>500</td><td>flatten/encode failed after a valid source was accepted</td></tr>
-        <tr><td>502</td><td>source answered without a usable object: permission denied, unexpected upstream status, oversized content, undecodable or unsupported image bytes</td></tr>
+        <tr><td>502</td><td>source answered without a usable object: permission denied, unexpected upstream status, oversized content (including an output taller or wider than the encoder accepts: 16383 px for WebP, 16384 for AVIF, 65500 for JPEG), undecodable or unsupported image bytes</td></tr>
         <tr><td>504</td><td>fetching the source timed out, or the whole request exceeded <code>request_timeout_ms</code></td></tr>
       </tbody>
     </table>
@@ -145,8 +170,11 @@ success_immutable = true</code></pre>
       above, and an <code>ETag</code> when the source exposed an object
       identity (S3 <code>ETag</code>/<code>VersionId</code>, HTTP
       <code>ETag</code>, or filesystem mtime+size+key). The tag combines
-      that identity with the resolved transform. Weak upstream tags stay
-      weak; filesystem identity is always weak.
+      that identity with the resolved transform and a derivation
+      generation, and it is always weak (<code>W/"…"</code>): the same
+      source and transform give the same picture, but not necessarily the
+      same bytes across libvips builds. The generation changes only when
+      caches should pick up new output for unchanged sources.
       <code>If-None-Match</code> matching that tag is
       <code>304 Not Modified</code> with the same cache policy, no body,
       and no source-body fetch or encode. A HEAD the origin refuses
@@ -166,13 +194,22 @@ success_immutable = true</code></pre>
       <code>source_too_large</code>, <code>source_unavailable</code>,
       <code>undecodable_source</code>,
       <code>flatten_failed</code>, <code>encode_failed</code>), mount, output
-      width/format, upstream status, byte counts, and elapsed milliseconds.
+      width/format, upstream status, byte counts, elapsed milliseconds, and
+      a <code>request_id</code>. It also says where the time went:
+      <code>identify_ms</code> (the <code>If-None-Match</code> lookup),
+      <code>wait_ms</code> (waiting for a derivation permit),
+      <code>fetch_ms</code>, and <code>process_ms</code>, each present only
+      when that stage ran, and for a timeout, <code>timeout_phase</code>
+      (<code>identify</code>, <code>queue</code>, <code>fetch</code>, or
+      <code>process</code>). The <code>request_id</code> is the caller's
+      <code>X-Request-Id</code>, else CloudFront's
+      <code>X-Amz-Cf-Id</code>, else generated.
       A source failure with an internal <code>detail</code> (S3 dispatch vs
       service error, HTTP connect vs unexpected status) also emits a
-      separate <code>{"event":"source_error","level":"warn","detail":"..."}</code>
+      separate <code>{"event":"source_error","level":"warn","request_id":"...","detail":"..."}</code>
       line immediately before <code>request_completed</code>, and a
       processing failure emits
-      <code>{"event":"process_error","level":"error","detail":"..."}</code>
+      <code>{"event":"process_error","level":"error","request_id":"...","detail":"..."}</code>
       the same way.
       <code>detail</code> never appears in the client JSON body.
       Response bodies, credentials, and query strings are never

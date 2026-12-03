@@ -29,6 +29,10 @@ pub struct AppConfig {
     pub allowed_widths: Vec<u32>,
     pub max_download_bytes: u64,
     pub max_source_megapixels: u64,
+    /// Megapixel limit for AVIF sources, which decode whole at about 20 MB
+    /// per megapixel (twice that with alpha). At most
+    /// `max_source_megapixels`, which is also the default.
+    pub max_avif_source_megapixels: u64,
     pub download_timeout_ms: u64,
     /// Whole-request deadline. `download_timeout_ms` is spent from this
     /// same budget; processing gets whatever remains after the fetch.
@@ -41,6 +45,11 @@ pub struct AppConfig {
     /// Whether 200s also carry `immutable`. Only safe when source paths
     /// are never overwritten (content-hashed names). Defaults to `false`.
     pub success_immutable: bool,
+    /// `s-maxage` on 200s and 304s: how long a CDN or other shared cache
+    /// keeps them before revalidating, while browsers keep
+    /// `success_ttl_seconds`. At most `success_ttl_seconds`; `None` (the
+    /// default) omits it.
+    pub success_shared_ttl_seconds: Option<u64>,
     pub not_found_ttl_seconds: u64,
     /// Per-format policies. Only formats present here are enabled.
     pub formats: BTreeMap<OutputFormat, FormatPolicy>,
@@ -176,12 +185,14 @@ struct RawConfig {
     allowed_widths: Vec<i64>,
     max_download_bytes: i64,
     max_source_megapixels: i64,
+    max_avif_source_megapixels: Option<i64>,
     download_timeout_ms: i64,
     request_timeout_ms: Option<i64>,
     max_redirects: i64,
     max_concurrent_derivations: i64,
     success_ttl_seconds: i64,
     success_immutable: Option<bool>,
+    success_shared_ttl_seconds: Option<i64>,
     not_found_ttl_seconds: i64,
     formats: BTreeMap<String, RawFormatPolicy>,
     sources: Vec<RawSource>,
@@ -234,6 +245,15 @@ fn validate(raw: RawConfig, base_dir: &Path) -> Result<AppConfig, ConfigError> {
         check_range("max_download_bytes", raw.max_download_bytes, 1, 104_857_600)? as u64;
     let max_source_megapixels =
         check_range("max_source_megapixels", raw.max_source_megapixels, 1, 500)? as u64;
+    let max_avif_source_megapixels = match raw.max_avif_source_megapixels {
+        Some(value) => check_range(
+            "max_avif_source_megapixels",
+            value,
+            1,
+            max_source_megapixels as i64,
+        )? as u64,
+        None => max_source_megapixels,
+    };
     let download_timeout_ms =
         check_range("download_timeout_ms", raw.download_timeout_ms, 1, 60_000)? as u64;
     // Optional with a default that sits under a typical 10-second host kill
@@ -272,6 +292,18 @@ fn validate(raw: RawConfig, base_dir: &Path) -> Result<AppConfig, ConfigError> {
         MAX_SUCCESS_TTL_SECONDS,
     )? as u64;
     let success_immutable = raw.success_immutable.unwrap_or(false);
+    let success_shared_ttl_seconds = raw
+        .success_shared_ttl_seconds
+        .map(|value| {
+            check_range(
+                "success_shared_ttl_seconds",
+                value,
+                1,
+                success_ttl_seconds as i64,
+            )
+        })
+        .transpose()?
+        .map(|value| value as u64);
     let not_found_ttl_seconds =
         check_range("not_found_ttl_seconds", raw.not_found_ttl_seconds, 1, 3_600)? as u64;
 
@@ -284,12 +316,14 @@ fn validate(raw: RawConfig, base_dir: &Path) -> Result<AppConfig, ConfigError> {
         allowed_widths,
         max_download_bytes,
         max_source_megapixels,
+        max_avif_source_megapixels,
         download_timeout_ms,
         request_timeout_ms,
         max_redirects,
         max_concurrent_derivations,
         success_ttl_seconds,
         success_immutable,
+        success_shared_ttl_seconds,
         not_found_ttl_seconds,
         formats,
         sources,

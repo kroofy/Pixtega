@@ -240,12 +240,14 @@ fn test_config_with_deadline(
         allowed_widths: vec![320, 640],
         max_download_bytes: 10 * 1024 * 1024,
         max_source_megapixels: 100,
+        max_avif_source_megapixels: 100,
         download_timeout_ms,
         request_timeout_ms,
         max_redirects: 3,
         max_concurrent_derivations: 4,
         success_ttl_seconds: SUCCESS_TTL,
         success_immutable: false,
+        success_shared_ttl_seconds: None,
         not_found_ttl_seconds: NOT_FOUND_TTL,
         formats,
         sources,
@@ -407,6 +409,41 @@ async fn success_uses_the_configured_ttl_and_is_not_immutable_by_default() {
     assert_security_headers(&response);
     assert_eq!(&response.body[..4], b"RIFF", "WebP container signature");
     assert!(response.header("etag").is_some(), "success has ETag");
+}
+
+/// `s-maxage` gives a CDN a shorter lifetime than browsers. It rides with
+/// the success policy only.
+#[tokio::test]
+async fn shared_ttl_is_on_200_and_304_but_never_on_errors() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("photo.jpg"), jpeg_fixture(800, 400)).unwrap();
+    let mut config = test_config(vec![filesystem_source(dir.path())], 10_000);
+    config.success_ttl_seconds = 31_536_000;
+    config.success_immutable = true;
+    config.success_shared_ttl_seconds = Some(86_400);
+    let addr = spawn_app(config).await;
+    let policy = "public, max-age=31536000, s-maxage=86400, immutable";
+
+    let target = "/images/files/photo.jpg/w320.webp";
+    let ok = send_request(addr, "GET", target).await;
+    assert_eq!(ok.status, 200);
+    assert_eq!(ok.header("cache-control"), Some(policy));
+
+    let etag = ok.header("etag").expect("etag").to_string();
+    let revalidated =
+        send_request_with_headers(addr, "GET", target, &[("If-None-Match", &etag)]).await;
+    assert_eq!(revalidated.status, 304);
+    assert_eq!(revalidated.header("cache-control"), Some(policy));
+
+    let missing = send_request(addr, "GET", "/images/files/nope.jpg/w320.webp").await;
+    assert_eq!(missing.status, 404);
+    assert_eq!(
+        missing.header("cache-control"),
+        Some(format!("public, max-age={NOT_FOUND_TTL}").as_str())
+    );
+    let rejected = send_request(addr, "GET", "/images/files/photo.jpg/w321.webp").await;
+    assert_eq!(rejected.status, 400);
+    assert_no_store(&rejected);
 }
 
 #[tokio::test]
@@ -594,7 +631,10 @@ async fn http_origin_etag_revalidates_via_head() {
         .header("etag")
         .expect("etag from upstream identity")
         .to_string();
-    assert!(etag.starts_with('"'), "strong upstream tag stays strong");
+    assert!(
+        etag.starts_with("W/\""),
+        "derived tags are weak even for a strong upstream tag, got {etag}"
+    );
 
     let revalidated = send_request_with_headers(
         addr,
@@ -609,7 +649,7 @@ async fn http_origin_etag_revalidates_via_head() {
 }
 
 #[tokio::test]
-async fn weak_upstream_etag_stays_weak_on_the_derived_tag() {
+async fn weak_upstream_etag_gives_a_weak_derived_tag() {
     let jpeg = jpeg_fixture(64, 64);
     let port = start_fixture(HashMap::from([(
         "/weak.jpg".to_string(),
@@ -760,7 +800,7 @@ async fn identify_head_403_falls_through_to_get() {
     .await;
     assert_eq!(response.status, 200, "HEAD 403 must not become the answer");
     let etag = response.header("etag").expect("etag from GET");
-    assert!(etag.starts_with('"'), "got {etag}");
+    assert!(etag.starts_with("W/\""), "got {etag}");
 }
 
 #[tokio::test]

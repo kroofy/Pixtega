@@ -2,13 +2,14 @@
 //! image processor, response headers, JSON error bodies, and completion
 //! logging.
 
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use axum::body::Body;
 use axum::extract::{Request, State};
 use axum::http::response::Builder;
-use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode, Uri};
+use axum::http::{header, HeaderMap, HeaderName, HeaderValue, Method, StatusCode, Uri};
 use axum::response::Response;
 use tokio::signal::unix::{signal, SignalKind};
 use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore};
@@ -17,8 +18,8 @@ use crate::allocator;
 use crate::config::AppConfig;
 use crate::errors::{ConfigError, Outcome, ProcessError, RequestError, SourceError};
 use crate::etag::derived_etag;
-use crate::logging::{Completion, ErrorEvent};
-use crate::processor;
+use crate::logging::{Completion, ErrorEvent, Phase};
+use crate::processor::{self, PixelLimits};
 use crate::request::parse_request;
 use crate::sources::SourceRegistry;
 use crate::types::{ObjectIdentity, ResolvedRequest, Transform};
@@ -27,7 +28,7 @@ use crate::types::{ObjectIdentity, ResolvedRequest, Transform};
 /// pipeline is [`processor::process_image`]; tests may substitute a slow or
 /// instrumented processor instead of relying on multi-second image fixtures.
 pub type ProcessFn =
-    Arc<dyn Fn(&[u8], &Transform, u64) -> Result<Vec<u8>, ProcessError> + Send + Sync>;
+    Arc<dyn Fn(Vec<u8>, &Transform, &PixelLimits) -> Result<Vec<u8>, ProcessError> + Send + Sync>;
 
 /// Stable public message for a request that ran out of its
 /// `request_timeout_ms` budget. Like the taxonomy messages, it never
@@ -59,13 +60,7 @@ pub struct AppState {
 impl AppState {
     /// Build the state for `config`, constructing its Source adapters.
     pub async fn new(config: AppConfig) -> Result<Arc<Self>, ConfigError> {
-        Self::with_processor(
-            config,
-            Arc::new(|bytes, transform, max_megapixels| {
-                processor::process_image(bytes, transform, max_megapixels)
-            }),
-        )
-        .await
+        Self::with_processor(config, Arc::new(processor::process_image)).await
     }
 
     /// [`AppState::new`] with an explicit processing function (test seam).
@@ -199,7 +194,16 @@ async fn handle(State(state): State<Arc<AppState>>, request: Request) -> Respons
     // Only the request line matters; the body (never read) is not Sync and
     // must not be captured across await points.
     let (parts, _body) = request.into_parts();
-    let (response, report) = respond(&state, &parts.method, &parts.uri, &parts.headers).await;
+    let request_id = request_id(&parts.headers);
+    let (response, mut report) = respond(
+        &state,
+        &parts.method,
+        &parts.uri,
+        &parts.headers,
+        &request_id,
+    )
+    .await;
+    report.request_id = Some(request_id);
     // 304 already has an empty body. Rebuilding it through `drop_body`
     // would advertise `Content-Length: 0`, which the matching GET 304
     // does not.
@@ -216,11 +220,49 @@ async fn handle(State(state): State<Arc<AppState>>, request: Request) -> Respons
     response
 }
 
+/// The id that ties a request's log lines together: the caller's
+/// `X-Request-Id`, else CloudFront's `X-Amz-Cf-Id`, else one generated
+/// here. A forwarded id is used only when it is 1..=128 visible ASCII
+/// characters, so a caller cannot put arbitrary text in the logs.
+fn request_id(headers: &HeaderMap) -> String {
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    static BOOT: OnceLock<u64> = OnceLock::new();
+
+    let forwarded = [
+        HeaderName::from_static("x-request-id"),
+        HeaderName::from_static("x-amz-cf-id"),
+    ]
+    .into_iter()
+    .find_map(|name| {
+        let value = headers.get(name)?.to_str().ok()?;
+        let valid = (1..=128).contains(&value.len()) && value.bytes().all(|b| b.is_ascii_graphic());
+        valid.then(|| value.to_string())
+    });
+    forwarded.unwrap_or_else(|| {
+        // Unique within the process; the start time and pid make
+        // collisions between instances unlikely.
+        let boot = *BOOT.get_or_init(|| {
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos() as u64);
+            nanos ^ (u64::from(std::process::id()) << 32)
+        });
+        let sequence = COUNTER.fetch_add(1, Ordering::Relaxed);
+        format!("{boot:016x}-{sequence:x}")
+    })
+}
+
+/// Milliseconds since `start`, for the completion event's phase timings.
+fn ms_since(start: tokio::time::Instant) -> u64 {
+    u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX)
+}
+
 async fn respond<'a>(
     state: &'a AppState,
     method: &Method,
     uri: &Uri,
     headers: &HeaderMap,
+    request_id: &str,
 ) -> (Response, Completion<'a>) {
     // The whole-request budget. Waiting for a derivation permit, fetching
     // the Source Object, and processing all spend from this one deadline,
@@ -269,7 +311,11 @@ async fn respond<'a>(
         .get(header::IF_NONE_MATCH)
         .and_then(|value| value.to_str().ok())
     {
-        match tokio::time::timeout_at(deadline, source.identify(&resolved.upstream_key)).await {
+        let started = tokio::time::Instant::now();
+        let identified =
+            tokio::time::timeout_at(deadline, source.identify(&resolved.upstream_key)).await;
+        report.identify_ms = Some(ms_since(started));
+        match identified {
             Ok(Ok(Some(identified))) => {
                 report.upstream_status = identified.upstream_status;
                 let etag = derived_etag(&identified.identity, &resolved.transform);
@@ -283,6 +329,7 @@ async fn respond<'a>(
             Ok(Ok(None)) => {}
             Ok(Err(SourceError::Timeout)) => {
                 report.outcome = Outcome::Timeout;
+                report.timeout_phase = Some(Phase::Identify);
                 let response = error_response(
                     state,
                     StatusCode::GATEWAY_TIMEOUT,
@@ -292,43 +339,49 @@ async fn respond<'a>(
             }
             Ok(Err(err)) => {
                 if let Some(detail) = err.detail() {
-                    ErrorEvent::source(detail).emit();
+                    ErrorEvent::source(request_id, detail).emit();
                 }
             }
-            Err(_elapsed) => return timeout_response(state, report),
+            Err(_elapsed) => return timeout_response(state, report, Phase::Identify),
         }
     }
 
     // One process-wide permit bounds fetching AND processing together. It
     // is owned so it can ride with the blocking work below and be released
     // only when that work truly finishes.
-    let permit =
-        match tokio::time::timeout_at(deadline, state.derivation_permits.clone().acquire_owned())
-            .await
-        {
-            Ok(acquired) => acquired.expect("derivation semaphore is never closed"),
-            Err(_elapsed) => return timeout_response(state, report),
-        };
+    let started = tokio::time::Instant::now();
+    let acquired =
+        tokio::time::timeout_at(deadline, state.derivation_permits.clone().acquire_owned()).await;
+    report.wait_ms = Some(ms_since(started));
+    let permit = match acquired {
+        Ok(acquired) => acquired.expect("derivation semaphore is never closed"),
+        Err(_elapsed) => return timeout_response(state, report, Phase::Queue),
+    };
 
     // The fetch spends from the same budget. The adapter's own
     // `download_timeout_ms` (validated to never exceed the request budget)
     // usually fires first; this outer bound only wins when earlier waiting
     // already consumed part of the budget. Dropping the fetch future
     // cancels the in-flight download.
-    let fetched =
-        match tokio::time::timeout_at(deadline, source.fetch(&resolved.upstream_key)).await {
-            Ok(Ok(fetched)) => fetched,
-            Ok(Err(err)) => {
-                report.outcome = err.outcome();
-                report.upstream_status = err.upstream_status();
-                if let Some(detail) = err.detail() {
-                    ErrorEvent::source(detail).emit();
-                }
-                let response = error_response(state, err.status(), err.public_message());
-                return (response, report);
+    let started = tokio::time::Instant::now();
+    let fetched = tokio::time::timeout_at(deadline, source.fetch(&resolved.upstream_key)).await;
+    report.fetch_ms = Some(ms_since(started));
+    let fetched = match fetched {
+        Ok(Ok(fetched)) => fetched,
+        Ok(Err(err)) => {
+            report.outcome = err.outcome();
+            report.upstream_status = err.upstream_status();
+            if err == SourceError::Timeout {
+                report.timeout_phase = Some(Phase::Fetch);
             }
-            Err(_elapsed) => return timeout_response(state, report),
-        };
+            if let Some(detail) = err.detail() {
+                ErrorEvent::source(request_id, detail).emit();
+            }
+            let response = error_response(state, err.status(), err.public_message());
+            return (response, report);
+        }
+        Err(_elapsed) => return timeout_response(state, report, Phase::Fetch),
+    };
     report.upstream_status = fetched.upstream_status;
     report.input_bytes = Some(fetched.bytes.len() as u64);
 
@@ -336,7 +389,7 @@ async fn respond<'a>(
     // fetch that exhausted it — a deadline in the past or exactly zero
     // remaining — means 504 without starting libvips at all.
     if deadline <= tokio::time::Instant::now() {
-        return timeout_response(state, report);
+        return timeout_response(state, report, Phase::Fetch);
     }
 
     // CPU-bound synchronous work on a blocking thread. The permit moves
@@ -346,18 +399,24 @@ async fn respond<'a>(
     // timeout instead would let abandoned encodes pile up past
     // `max_concurrent_derivations`.
     let transform = resolved.transform;
-    let max_megapixels = state.config.max_source_megapixels;
+    let limits = PixelLimits {
+        max_source_megapixels: state.config.max_source_megapixels,
+        max_avif_source_megapixels: state.config.max_avif_source_megapixels,
+    };
     let source_bytes = fetched.bytes;
     let process = state.process.clone();
     let slot = DerivationSlot {
         permit: Some(permit),
         ended: state.derivation_ended.clone(),
     };
+    let started = tokio::time::Instant::now();
     let join = tokio::task::spawn_blocking(move || {
         let _slot = slot;
-        process(&source_bytes, &transform, max_megapixels)
+        process(source_bytes, &transform, &limits)
     });
-    let processed = match tokio::time::timeout_at(deadline, join).await {
+    let joined = tokio::time::timeout_at(deadline, join).await;
+    report.process_ms = Some(ms_since(started));
+    let processed = match joined {
         // A JoinError's text can carry the panic payload; log only which
         // way the task failed.
         Ok(joined) => joined.unwrap_or_else(|join_error| {
@@ -370,7 +429,7 @@ async fn respond<'a>(
                 detail: format!("processing task {how}"),
             })
         }),
-        Err(_elapsed) => return timeout_response(state, report),
+        Err(_elapsed) => return timeout_response(state, report, Phase::Process),
     };
 
     let derived = match processed {
@@ -378,7 +437,7 @@ async fn respond<'a>(
         Err(err) => {
             report.outcome = err.outcome();
             if let Some(detail) = err.detail() {
-                ErrorEvent::process(detail).emit();
+                ErrorEvent::process(request_id, detail).emit();
             }
             let response = error_response(state, err.status(), err.public_message());
             return (response, report);
@@ -398,8 +457,10 @@ async fn respond<'a>(
 fn timeout_response<'a>(
     state: &AppState,
     mut report: Completion<'a>,
+    phase: Phase,
 ) -> (Response, Completion<'a>) {
     report.outcome = Outcome::Timeout;
+    report.timeout_phase = Some(phase);
     let response = error_response(state, StatusCode::GATEWAY_TIMEOUT, REQUEST_TIMEOUT_MESSAGE);
     (response, report)
 }
@@ -432,8 +493,12 @@ fn cache_control_value(state: &AppState) -> String {
     } else {
         ""
     };
+    let shared = match state.config.success_shared_ttl_seconds {
+        Some(seconds) => format!(", s-maxage={seconds}"),
+        None => String::new(),
+    };
     format!(
-        "public, max-age={}{immutable}",
+        "public, max-age={}{shared}{immutable}",
         state.config.success_ttl_seconds
     )
 }
@@ -499,4 +564,42 @@ fn error_response(state: &AppState, status: StatusCode, message: &str) -> Respon
     security_headers(builder)
         .body(Body::from(body))
         .expect("static header set is always valid")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn headers(pairs: &[(&'static str, &str)]) -> HeaderMap {
+        let mut map = HeaderMap::new();
+        for (name, value) in pairs {
+            map.insert(*name, HeaderValue::from_str(value).unwrap());
+        }
+        map
+    }
+
+    #[test]
+    fn request_id_prefers_x_request_id_then_cloudfront() {
+        let both = headers(&[("x-request-id", "app-1"), ("x-amz-cf-id", "cf-1")]);
+        assert_eq!(request_id(&both), "app-1");
+        assert_eq!(request_id(&headers(&[("x-amz-cf-id", "cf-1")])), "cf-1");
+    }
+
+    /// A forwarded id that is empty, too long, or not visible ASCII is
+    /// replaced by a generated one, which is unique per request.
+    #[test]
+    fn unusable_forwarded_ids_are_replaced() {
+        let long = "a".repeat(129);
+        for bad in ["", "has space", long.as_str()] {
+            let id = request_id(&headers(&[("x-request-id", bad)]));
+            assert_ne!(id, bad);
+            assert!(id.contains('-'), "generated id, got {id:?}");
+        }
+        assert_eq!(
+            request_id(&headers(&[("x-request-id", &long[..128])])),
+            &long[..128]
+        );
+        let none = HeaderMap::new();
+        assert_ne!(request_id(&none), request_id(&none));
+    }
 }

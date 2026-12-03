@@ -10,7 +10,7 @@
 use std::io::Cursor;
 
 use image::{DynamicImage, RgbImage};
-use pixtega::processor::{process_image, verify_encoders};
+use pixtega::processor::{process_image, verify_encoders, PixelLimits};
 use pixtega::types::{OutputFormat, Transform};
 
 const ALL_FORMATS: [OutputFormat; 3] = [OutputFormat::Webp, OutputFormat::Avif, OutputFormat::Jpeg];
@@ -29,13 +29,16 @@ fn verify_encoders_initializes_the_runtime_and_probes_every_encoder() {
     let source = buf.into_inner();
     for format in ALL_FORMATS {
         process_image(
-            &source,
+            source.clone(),
             &Transform {
                 width: 4,
                 format,
                 quality: 60,
             },
-            100,
+            &PixelLimits {
+                max_source_megapixels: 100,
+                max_avif_source_megapixels: 100,
+            },
         )
         .unwrap_or_else(|err| panic!("{format}: derivation after startup verification: {err:?}"));
     }

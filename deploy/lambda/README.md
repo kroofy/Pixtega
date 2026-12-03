@@ -203,6 +203,16 @@ Put CloudFront in front of it:
   function. Then remove both public `NONE` permissions added above
   (`aws lambda remove-permission --function-name pixtega --statement-id public-url`,
   then again with `--statement-id public-url-invoke`).
+- The example config gives CloudFront a one-day lifetime
+  (`success_shared_ttl_seconds`) and browsers a year; keep the cache
+  policy's **Maximum TTL** at least that. Enable **Origin Shield** and an
+  **AWS WAF rate-based rule**. See
+  "Behind a CDN" in the [README](../../README.md#behind-a-cdn) for why.
+- Set **reserved concurrency** on the function
+  (`aws lambda put-function-concurrency --function-name pixtega
+  --reserved-concurrent-executions 20`, sized to your source and budget).
+  Each instance derives one image at a time, so this is the service's
+  overall derivation limit; without it the account's concurrency is.
 - Without OAC, at minimum keep the raw Function URL secret and monitor
   invocations — but IAM auth + OAC is the supported way to prevent
   callers from bypassing the CDN (and its cache) entirely.
@@ -260,5 +270,10 @@ S3 mount, e.g. `${FUNCTION_URL}images/photos/cat.3f9a1c7e.jpg/w1280.webp`.
   function at all.
 - **`max_concurrent_derivations` is per instance.** Lambda sends one
   request at a time to each execution environment (unless you have opted
-  into multi-concurrency features), so this limit rarely binds there; it
-  still protects you when running the same image on ECS/EC2.
+  into multi-concurrency features), so the example config sets it to 1;
+  reserved concurrency is the overall limit. Raise it when running the
+  same image on ECS/EC2.
+- **AVIF sources need the most memory.** They decode whole at about 20 MB
+  per megapixel, twice that with transparency, so the example config caps
+  them at 16 MP (`max_avif_source_megapixels`) for a 1024 MB function.
+  Raise it together with the function's memory.

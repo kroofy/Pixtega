@@ -15,6 +15,10 @@ allowed_widths = [320, 640, 1280, 1920]
 
 max_download_bytes = 52428800
 max_source_megapixels = 100
+# AVIF sources decode whole whatever the output width, at about 20 MB per
+# megapixel (twice that with transparency), so they get their own limit.
+# 16 MP keeps the largest AVIF within a 1024 MB function. Optional; at most max_source_megapixels, which is also the default.
+max_avif_source_megapixels = 16
 download_timeout_ms = 5000
 # Keep the whole-request deadline below the Lambda function timeout. If the
 # host kills the sandbox mid-derivation on a streaming Function URL, the
@@ -23,7 +27,10 @@ download_timeout_ms = 5000
 # `no-store` first. download_timeout_ms is spent from the same budget.
 request_timeout_ms = 9000
 max_redirects = 3
-max_concurrent_derivations = 8
+# Lambda sends one request at a time to each execution environment, so
+# one derivation slot is all an instance uses; it also caps the allocator
+# at one arena. The overall limit is the function's reserved concurrency.
+max_concurrent_derivations = 1
 # Cache policy for 200s. Recommended: give every source image a unique,
 # content-derived name (for example a hash, photos/example.6acca6c1.jpg) and
 # never overwrite it. A path then always means the same bytes, so it can be
@@ -33,6 +40,10 @@ max_concurrent_derivations = 8
 # once that lifetime runs out.
 success_ttl_seconds = 31536000
 success_immutable = true
+# How long a CDN keeps a 200 before revalidating, while browsers keep
+# success_ttl_seconds. Added to 200s and 304s as s-maxage. Optional; at
+# most success_ttl_seconds.
+success_shared_ttl_seconds = 86400
 not_found_ttl_seconds = 60
 
 [formats.webp]

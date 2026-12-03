@@ -186,6 +186,12 @@ fn assert_completion_shape(event: &serde_json::Value) {
         "outcome {outcome:?} outside the closed set"
     );
     assert!(event["elapsed_ms"].as_u64().is_some(), "elapsed_ms");
+    assert!(
+        event["request_id"]
+            .as_str()
+            .is_some_and(|id| !id.is_empty()),
+        "request_id"
+    );
 }
 
 fn assert_no_line_contains(guard: &ChildGuard, needle: &str) {
@@ -665,6 +671,13 @@ async fn e2e_denied_source_returns_a_non_cacheable_502() {
     );
     assert_eq!(warns[0]["level"], "warn");
     assert_eq!(warns[0]["detail"], "unexpected upstream status");
+    assert_eq!(
+        warns[0]["request_id"], events[0]["request_id"],
+        "the warn line names the request it belongs to"
+    );
+    assert!(events[0]["wait_ms"].as_u64().is_some(), "wait_ms");
+    assert!(events[0]["fetch_ms"].as_u64().is_some(), "fetch_ms");
+    assert!(events[0].get("process_ms").is_none(), "never processed");
 }
 
 #[tokio::test]
@@ -687,6 +700,7 @@ async fn e2e_slow_source_returns_a_non_cacheable_504() {
     let events = wait_for_completions(&service, 1).await;
     assert_completion_shape(&events[0]);
     assert_eq!(events[0]["outcome"], "timeout");
+    assert_eq!(events[0]["timeout_phase"], "fetch");
 }
 
 // ---------------------------------------------------------------------------

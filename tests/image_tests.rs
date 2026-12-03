@@ -17,7 +17,7 @@ use std::io::Cursor;
 use image::{DynamicImage, GenericImageView, RgbImage, RgbaImage};
 use libvips::VipsImage;
 use pixtega::errors::ProcessError;
-use pixtega::processor::{init_vips, process_image};
+use pixtega::processor::{init_vips, process_image, PixelLimits};
 use pixtega::types::{OutputFormat, Transform};
 
 // ---------------------------------------------------------------- helpers
@@ -254,6 +254,15 @@ fn assert_too_many_pixels(result: Result<Vec<u8>, ProcessError>, what: &str) {
 
 const MP: u64 = 100; // generous default megapixel limit for happy paths
 
+/// [`process_image`] with one megapixel limit for every source format.
+fn derive(source: &[u8], transform: &Transform, megapixels: u64) -> Result<Vec<u8>, ProcessError> {
+    let limits = PixelLimits {
+        max_source_megapixels: megapixels,
+        max_avif_source_megapixels: megapixels,
+    };
+    process_image(source.to_vec(), transform, &limits)
+}
+
 const ALL_FORMATS: [OutputFormat; 3] = [OutputFormat::Webp, OutputFormat::Avif, OutputFormat::Jpeg];
 
 // ------------------------------------------------------------------ tests
@@ -262,7 +271,7 @@ const ALL_FORMATS: [OutputFormat; 3] = [OutputFormat::Webp, OutputFormat::Avif, 
 fn downscale_preserves_aspect_ratio() {
     init_vips();
     let source = jpeg_fixture(2000, 1000);
-    let out = process_image(&source, &tf(500, OutputFormat::Webp, 80), MP).unwrap();
+    let out = derive(&source, &tf(500, OutputFormat::Webp, 80), MP).unwrap();
     let decoded = decode_with_image_crate(&out);
     assert_eq!(decoded.dimensions(), (500, 250));
 }
@@ -272,7 +281,7 @@ fn narrow_source_is_never_upscaled() {
     init_vips();
     let source = jpeg_fixture(400, 300);
     for format in ALL_FORMATS {
-        let out = process_image(&source, &tf(1920, format, 80), MP).unwrap();
+        let out = derive(&source, &tf(1920, format, 80), MP).unwrap();
         let (w, h) = match format {
             OutputFormat::Avif => {
                 let (w, h, _) = avif_properties(&out);
@@ -293,7 +302,7 @@ fn outputs_have_requested_dimensions_and_container_signatures() {
     init_vips();
     let source = jpeg_fixture(800, 600);
     for format in ALL_FORMATS {
-        let out = process_image(&source, &tf(320, format, 80), MP).unwrap();
+        let out = derive(&source, &tf(320, format, 80), MP).unwrap();
         match format {
             OutputFormat::Jpeg => {
                 assert_jpeg_signature(&out);
@@ -316,7 +325,7 @@ fn outputs_have_requested_dimensions_and_container_signatures() {
 fn transparent_source_flattens_to_white_for_jpeg() {
     init_vips();
     let source = transparent_png_fixture();
-    let out = process_image(&source, &tf(64, OutputFormat::Jpeg, 85), MP).unwrap();
+    let out = derive(&source, &tf(64, OutputFormat::Jpeg, 85), MP).unwrap();
     assert_jpeg_signature(&out);
     let decoded = decode_with_image_crate(&out).to_rgb8();
     assert_eq!(decoded.dimensions(), (64, 64));
@@ -337,7 +346,7 @@ fn transparent_source_flattens_to_white_for_jpeg() {
 fn transparency_survives_webp() {
     init_vips();
     let source = transparent_png_fixture();
-    let out = process_image(&source, &tf(64, OutputFormat::Webp, 80), MP).unwrap();
+    let out = derive(&source, &tf(64, OutputFormat::Webp, 80), MP).unwrap();
     assert_webp_signature(&out);
     let decoded = decode_with_image_crate(&out).to_rgba8();
     assert_eq!(decoded.dimensions(), (64, 64));
@@ -357,7 +366,7 @@ fn transparency_survives_webp() {
 fn transparency_survives_avif() {
     init_vips();
     let source = transparent_png_fixture();
-    let out = process_image(&source, &tf(64, OutputFormat::Avif, 55), MP).unwrap();
+    let out = derive(&source, &tf(64, OutputFormat::Avif, 55), MP).unwrap();
     assert_avif_signature(&out);
     // The image crate cannot decode AVIF; verify through libvips instead.
     let img = VipsImage::new_from_buffer(&out, "").expect("output AVIF must load");
@@ -372,8 +381,8 @@ fn transparency_survives_avif() {
 fn quality_parameter_reaches_the_encoder() {
     init_vips();
     let source = encode_jpeg(&noise_rgb(256, 256));
-    let low = process_image(&source, &tf(256, OutputFormat::Jpeg, 70), MP).unwrap();
-    let high = process_image(&source, &tf(256, OutputFormat::Jpeg, 92), MP).unwrap();
+    let low = derive(&source, &tf(256, OutputFormat::Jpeg, 70), MP).unwrap();
+    let high = derive(&source, &tf(256, OutputFormat::Jpeg, 92), MP).unwrap();
     assert!(
         high.len() > low.len(),
         "noisy content at q92 ({} bytes) must be larger than at q70 ({} bytes)",
@@ -420,7 +429,7 @@ fn avif_is_encoded_at_effort_3() {
         "the fixture must encode differently at efforts 3 and 4"
     );
 
-    let out = process_image(&source, &tf(256, OutputFormat::Avif, 55), MP).unwrap();
+    let out = derive(&source, &tf(256, OutputFormat::Avif, 55), MP).unwrap();
     assert!(
         out == at_effort(3),
         "AVIF output must be what libvips encodes at effort 3"
@@ -433,18 +442,87 @@ fn source_above_megapixel_limit_is_rejected() {
     // 2000x1000 = 2.0 MP against a 1 MP limit.
     let source = jpeg_fixture(2000, 1000);
     assert_too_many_pixels(
-        process_image(&source, &tf(500, OutputFormat::Webp, 80), 1),
+        derive(&source, &tf(500, OutputFormat::Webp, 80), 1),
         "2000x1000 with max 1 MP",
     );
     // 5000x300 = 1.5 MP: rejected at 1 MP, accepted at 2 MP (boundary is
     // enforced on the pixel product, not on either dimension alone).
     let long = jpeg_fixture(5000, 300);
     assert_too_many_pixels(
-        process_image(&long, &tf(320, OutputFormat::Jpeg, 85), 1),
+        derive(&long, &tf(320, OutputFormat::Jpeg, 85), 1),
         "5000x300 with max 1 MP",
     );
-    process_image(&long, &tf(320, OutputFormat::Jpeg, 85), 2)
-        .expect("5000x300 fits within a 2 MP limit");
+    derive(&long, &tf(320, OutputFormat::Jpeg, 85), 2).expect("5000x300 fits within a 2 MP limit");
+}
+
+/// AVIF sources decode whole whatever the output width, so they have
+/// their own megapixel limit; other formats keep the general one.
+#[test]
+fn avif_sources_use_their_own_megapixel_limit() {
+    init_vips();
+    // 1500x1000 = 1.5 MP.
+    let jpeg = jpeg_fixture(1500, 1000);
+    let avif = derive(&jpeg, &tf(1500, OutputFormat::Avif, 55), MP).unwrap();
+    let limits = PixelLimits {
+        max_source_megapixels: 2,
+        max_avif_source_megapixels: 1,
+    };
+    assert_too_many_pixels(
+        process_image(avif.clone(), &tf(320, OutputFormat::Webp, 80), &limits),
+        "1.5 MP AVIF with an AVIF limit of 1 MP",
+    );
+    process_image(jpeg, &tf(320, OutputFormat::Webp, 80), &limits)
+        .expect("1.5 MP JPEG fits the general limit of 2 MP");
+    let roomy = PixelLimits {
+        max_source_megapixels: 2,
+        max_avif_source_megapixels: 2,
+    };
+    process_image(avif, &tf(320, OutputFormat::Webp, 80), &roomy)
+        .expect("1.5 MP AVIF fits an AVIF limit of 2 MP");
+}
+
+/// A source narrower than the request is not downscaled, so a very tall
+/// one keeps its height. Past what the encoder accepts it is refused before
+/// encoding (502) instead of failing in the encoder (500). Each limit is
+/// derived at exactly its value, which checks the measured encoder limits
+/// against the libvips this runs on.
+#[test]
+fn outputs_taller_than_the_encoder_accepts_are_refused() {
+    init_vips();
+    for (format, max) in [
+        (OutputFormat::Webp, 16_383),
+        (OutputFormat::Avif, 16_384),
+        (OutputFormat::Jpeg, 65_500),
+    ] {
+        let at_limit = png_fixture(2, max);
+        let out = derive(&at_limit, &tf(320, format, 60), MP)
+            .unwrap_or_else(|err| panic!("{format}: 2x{max} must encode: {err:?}"));
+        assert!(!out.is_empty());
+        assert_too_many_pixels(
+            derive(&png_fixture(2, max + 1), &tf(320, format, 60), MP),
+            &format!("{format}: 2x{} output", max + 1),
+        );
+    }
+    // A wider source scales down to the requested width, and its height
+    // with it, rounded as libvips rounds: 500x25599 at w320 and 18x42129
+    // at w7 (a half-pixel tie) both come out 16383 tall and just fit WebP,
+    // while 100x40000 at w64 is 64x25600, still too tall.
+    derive(
+        &png_fixture(500, 25_599),
+        &tf(320, OutputFormat::Webp, 60),
+        MP,
+    )
+    .expect("500x25599 at w320 is 320x16383");
+    derive(&png_fixture(18, 42_129), &tf(7, OutputFormat::Webp, 60), MP)
+        .expect("18x42129 at w7 is 7x16383");
+    assert_too_many_pixels(
+        derive(
+            &png_fixture(100, 40_000),
+            &tf(64, OutputFormat::Webp, 60),
+            MP,
+        ),
+        "100x40000 at w64 WebP",
+    );
 }
 
 #[test]
@@ -458,7 +536,7 @@ fn dimension_check_uses_checked_arithmetic_before_decode() {
     // exercised below.
     let huge = huge_header_png(100_000, 100_000);
     assert_too_many_pixels(
-        process_image(&huge, &tf(320, OutputFormat::Webp, 80), 500),
+        derive(&huge, &tf(320, OutputFormat::Webp, 80), 500),
         "100000x100000 header with max 500 MP",
     );
     // Documented choice: if max_source_megapixels * 1_000_000 overflows
@@ -466,11 +544,11 @@ fn dimension_check_uses_checked_arithmetic_before_decode() {
     // rather than silently accepted.
     let tiny = png_fixture(4, 4);
     assert_too_many_pixels(
-        process_image(&tiny, &tf(4, OutputFormat::Webp, 80), u64::MAX),
+        derive(&tiny, &tf(4, OutputFormat::Webp, 80), u64::MAX),
         "limit arithmetic overflow",
     );
     // Control: the same tiny image passes under a sane limit.
-    process_image(&tiny, &tf(4, OutputFormat::Webp, 80), 1).expect("4x4 fits within 1 MP");
+    derive(&tiny, &tf(4, OutputFormat::Webp, 80), 1).expect("4x4 fits within 1 MP");
 }
 
 #[test]
@@ -480,17 +558,17 @@ fn exif_orientation_is_applied_before_resize_and_metadata_is_stripped() {
     let oriented = with_exif_orientation(&plain, 6); // 90 degrees: 100x50 -> 50x100
 
     // Without the tag the source stays 100x50 (and is not upscaled).
-    let control = process_image(&plain, &tf(1920, OutputFormat::Jpeg, 85), MP).unwrap();
+    let control = derive(&plain, &tf(1920, OutputFormat::Jpeg, 85), MP).unwrap();
     assert_eq!(decode_with_image_crate(&control).dimensions(), (100, 50));
 
     // Orientation 6 swaps the axes: oriented size is 50x100, kept as-is
     // because 50 < 1920 (no upscale of the oriented width).
-    let unresized = process_image(&oriented, &tf(1920, OutputFormat::Jpeg, 85), MP).unwrap();
+    let unresized = derive(&oriented, &tf(1920, OutputFormat::Jpeg, 85), MP).unwrap();
     assert_eq!(decode_with_image_crate(&unresized).dimensions(), (50, 100));
 
     // Resize happens after orientation: w25 against oriented 50x100 halves
     // both oriented axes. (Resizing before orienting would give 25x12->12x25.)
-    let resized = process_image(&oriented, &tf(25, OutputFormat::Jpeg, 85), MP).unwrap();
+    let resized = derive(&oriented, &tf(25, OutputFormat::Jpeg, 85), MP).unwrap();
     assert_eq!(decode_with_image_crate(&resized).dimensions(), (25, 50));
 
     // Source metadata must be stripped: no EXIF marker survives.
@@ -508,13 +586,13 @@ fn animated_input_is_rejected() {
     // Animated WebP: an accepted container carrying animation.
     let animated_webp = animated_webp_fixture();
     assert_undecodable(
-        process_image(&animated_webp, &tf(320, OutputFormat::Jpeg, 85), MP),
+        derive(&animated_webp, &tf(320, OutputFormat::Jpeg, 85), MP),
         "animated WebP",
     );
     // Animated GIF: rejected regardless (GIF is not a whitelisted loader).
     let animated_gif = animated_gif_fixture();
     assert_undecodable(
-        process_image(&animated_gif, &tf(320, OutputFormat::Jpeg, 85), MP),
+        derive(&animated_gif, &tf(320, OutputFormat::Jpeg, 85), MP),
         "animated GIF",
     );
 }
@@ -525,7 +603,7 @@ fn document_and_unsupported_raster_input_is_rejected() {
     let svg = b"<?xml version=\"1.0\"?><svg xmlns=\"http://www.w3.org/2000/svg\" \
                 width=\"64\" height=\"64\"><rect width=\"64\" height=\"64\" fill=\"red\"/></svg>";
     assert_undecodable(
-        process_image(svg, &tf(320, OutputFormat::Webp, 80), MP),
+        derive(svg, &tf(320, OutputFormat::Webp, 80), MP),
         "SVG document",
     );
 
@@ -533,7 +611,7 @@ fn document_and_unsupported_raster_input_is_rejected() {
                 2 0 obj\n<< /Type /Pages /Kids [] /Count 0 >>\nendobj\n\
                 trailer\n<< /Root 1 0 R >>\n%%EOF\n";
     assert_undecodable(
-        process_image(pdf, &tf(320, OutputFormat::Webp, 80), MP),
+        derive(pdf, &tf(320, OutputFormat::Webp, 80), MP),
         "PDF document",
     );
 
@@ -543,7 +621,7 @@ fn document_and_unsupported_raster_input_is_rejected() {
         .write_to(&mut tiff, image::ImageFormat::Tiff)
         .expect("fixture TIFF encode");
     assert_undecodable(
-        process_image(&tiff.into_inner(), &tf(320, OutputFormat::Webp, 80), MP),
+        derive(&tiff.into_inner(), &tf(320, OutputFormat::Webp, 80), MP),
         "TIFF raster",
     );
 
@@ -554,7 +632,7 @@ fn document_and_unsupported_raster_input_is_rejected() {
     heic.extend_from_slice(&0u32.to_be_bytes());
     heic.extend_from_slice(b"heicmif1");
     assert_undecodable(
-        process_image(&heic, &tf(320, OutputFormat::Webp, 80), MP),
+        derive(&heic, &tf(320, OutputFormat::Webp, 80), MP),
         "HEIC container",
     );
 }
@@ -564,7 +642,7 @@ fn invalid_image_bytes_are_undecodable() {
     init_vips();
     // Bytes no loader recognizes at all.
     assert_undecodable(
-        process_image(
+        derive(
             b"this is definitely not an image",
             &tf(320, OutputFormat::Webp, 80),
             MP,
@@ -575,7 +653,7 @@ fn invalid_image_bytes_are_undecodable() {
     let full = jpeg_fixture(600, 400);
     let truncated = &full[..full.len() / 2];
     assert_undecodable(
-        process_image(truncated, &tf(320, OutputFormat::Webp, 80), MP),
+        derive(truncated, &tf(320, OutputFormat::Webp, 80), MP),
         "truncated JPEG",
     );
 }
@@ -588,18 +666,18 @@ fn webp_and_avif_sources_are_accepted() {
     DynamicImage::ImageRgb8(gradient_rgb(300, 200))
         .write_to(&mut webp, image::ImageFormat::WebP)
         .expect("fixture WebP encode");
-    let out = process_image(&webp.into_inner(), &tf(150, OutputFormat::Jpeg, 85), MP).unwrap();
+    let out = derive(&webp.into_inner(), &tf(150, OutputFormat::Jpeg, 85), MP).unwrap();
     assert_eq!(decode_with_image_crate(&out).dimensions(), (150, 100));
 
     // AVIF source: derive one with the processor itself, then feed it back.
-    let avif = process_image(
+    let avif = derive(
         &jpeg_fixture(300, 200),
         &tf(300, OutputFormat::Avif, 55),
         MP,
     )
     .unwrap();
     assert_avif_signature(&avif);
-    let out = process_image(&avif, &tf(150, OutputFormat::Webp, 80), MP).unwrap();
+    let out = derive(&avif, &tf(150, OutputFormat::Webp, 80), MP).unwrap();
     assert_eq!(decode_with_image_crate(&out).dimensions(), (150, 100));
 }
 
@@ -608,7 +686,7 @@ fn webp_and_avif_sources_are_accepted() {
 #[test]
 fn avif_with_mif1_major_brand_is_accepted() {
     init_vips();
-    let mut avif = process_image(
+    let mut avif = derive(
         &jpeg_fixture(300, 200),
         &tf(300, OutputFormat::Avif, 55),
         MP,
@@ -627,12 +705,12 @@ fn avif_with_mif1_major_brand_is_accepted() {
     );
 
     avif[8..12].copy_from_slice(b"mif1");
-    let out = process_image(&avif, &tf(150, OutputFormat::Webp, 80), MP)
+    let out = derive(&avif, &tf(150, OutputFormat::Webp, 80), MP)
         .expect("mif1-major AVIF must be accepted");
     assert_eq!(decode_with_image_crate(&out).dimensions(), (150, 100));
 
     // A container with no AVIF brand anywhere (HEIC-style) stays rejected.
-    let mut heic = process_image(
+    let mut heic = derive(
         &jpeg_fixture(300, 200),
         &tf(300, OutputFormat::Avif, 55),
         MP,
@@ -646,7 +724,7 @@ fn avif_with_mif1_major_brand_is_accepted() {
         }
     }
     assert_undecodable(
-        process_image(&heic, &tf(150, OutputFormat::Webp, 80), MP),
+        derive(&heic, &tf(150, OutputFormat::Webp, 80), MP),
         "heic-branded container",
     );
 }
@@ -659,8 +737,8 @@ fn quality_parameter_reaches_the_webp_and_avif_encoders() {
     init_vips();
     let source = encode_jpeg(&noise_rgb(256, 256));
     for (format, low_q, high_q) in [(OutputFormat::Webp, 60, 92), (OutputFormat::Avif, 30, 90)] {
-        let low = process_image(&source, &tf(256, format, low_q), MP).unwrap();
-        let high = process_image(&source, &tf(256, format, high_q), MP).unwrap();
+        let low = derive(&source, &tf(256, format, low_q), MP).unwrap();
+        let high = derive(&source, &tf(256, format, high_q), MP).unwrap();
         assert!(
             high.len() > low.len(),
             "{format}: noisy content at q{high_q} ({} bytes) must be larger than at q{low_q} ({} bytes)",
@@ -675,7 +753,7 @@ fn quality_parameter_reaches_the_webp_and_avif_encoders() {
 #[test]
 fn avif_output_is_eight_bit() {
     init_vips();
-    let out = process_image(
+    let out = derive(
         &jpeg_fixture(300, 200),
         &tf(300, OutputFormat::Avif, 55),
         MP,
@@ -696,7 +774,7 @@ fn webp_and_avif_outputs_strip_source_metadata() {
     init_vips();
     let source = with_exif_orientation(&jpeg_fixture(100, 50), 1);
     for format in [OutputFormat::Webp, OutputFormat::Avif] {
-        let out = process_image(&source, &tf(100, format, 80), MP).unwrap();
+        let out = derive(&source, &tf(100, format, 80), MP).unwrap();
         assert!(
             !out.windows(4).any(|w| w.eq_ignore_ascii_case(b"Exif")),
             "{format}: output must not contain an EXIF block"
@@ -731,7 +809,7 @@ fn vp8x_animation_check_applies_only_to_webp_sources() {
         "fixture must mimic the animation bit"
     );
 
-    let out = process_image(&crafted, &tf(32, OutputFormat::Webp, 80), MP)
+    let out = derive(&crafted, &tf(32, OutputFormat::Webp, 80), MP)
         .expect("a JPEG mimicking VP8X offsets must still be processed");
     assert_eq!(decode_with_image_crate(&out).dimensions(), (32, 16));
 }
