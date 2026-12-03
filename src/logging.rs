@@ -30,6 +30,40 @@ pub struct Completion<'a> {
     pub input_bytes: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub output_bytes: Option<u64>,
+    /// Time spent resolving the upstream identity for `If-None-Match`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub identify_ms: Option<u64>,
+    /// Time spent waiting for a derivation permit.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub wait_ms: Option<u64>,
+    /// Time spent fetching the Source Object.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fetch_ms: Option<u64>,
+    /// Time spent decoding and encoding, or waiting for it until the
+    /// deadline.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub process_ms: Option<u64>,
+    /// Where the request ran out of time, when `outcome` is `timeout`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub timeout_phase: Option<Phase>,
+    /// Ties this line to the request's `source_error` / `process_error`
+    /// lines. Set by the handler once the response is built.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub request_id: Option<String>,
+}
+
+/// A stage of answering a request, for `timeout_phase`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Phase {
+    /// Resolving the upstream identity for `If-None-Match`.
+    Identify,
+    /// Waiting for a derivation permit.
+    Queue,
+    /// Fetching the Source Object.
+    Fetch,
+    /// Decoding and encoding.
+    Process,
 }
 
 impl<'a> Completion<'a> {
@@ -42,6 +76,12 @@ impl<'a> Completion<'a> {
             upstream_status: None,
             input_bytes: None,
             output_bytes: None,
+            identify_ms: None,
+            wait_ms: None,
+            fetch_ms: None,
+            process_ms: None,
+            timeout_phase: None,
+            request_id: None,
         }
     }
 
@@ -93,24 +133,27 @@ impl Serialize for OutputFormat {
 pub struct ErrorEvent {
     pub event: &'static str,
     pub level: &'static str,
+    pub request_id: String,
     pub detail: String,
 }
 
 impl ErrorEvent {
     /// A Source failure: `source_error`, warn level.
-    pub fn source(detail: impl Into<String>) -> Self {
+    pub fn source(request_id: &str, detail: impl Into<String>) -> Self {
         ErrorEvent {
             event: "source_error",
             level: "warn",
+            request_id: request_id.to_string(),
             detail: detail.into(),
         }
     }
 
     /// A processing failure: `process_error`, error level.
-    pub fn process(detail: impl Into<String>) -> Self {
+    pub fn process(request_id: &str, detail: impl Into<String>) -> Self {
         ErrorEvent {
             event: "process_error",
             level: "error",
+            request_id: request_id.to_string(),
             detail: detail.into(),
         }
     }

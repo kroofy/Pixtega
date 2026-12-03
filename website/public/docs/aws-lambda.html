@@ -137,7 +137,13 @@ curl -o out.webp "${FUNCTION_URL}images/fixtures/photos/example.6acca6c1.jpg/w64
       <code>NONE</code> resource-policy statements:
       <code>lambda:InvokeFunctionUrl</code> and the scoped
       <code>lambda:InvokeFunction</code>
-      (<code>--invoked-via-function-url</code>). Details in
+      (<code>--invoked-via-function-url</code>). Keep the cache policy's
+      Maximum TTL at least <code>success_shared_ttl_seconds</code>, enable
+      Origin Shield and an AWS WAF
+      rate-based rule (see <a href="/docs/api.html#behind-a-cdn">Behind a
+      CDN</a>), and set reserved concurrency on the function: each instance
+      derives one image at a time, so that is the service's overall
+      derivation limit. Details in
       <a href="https://github.com/kroofy/Pixtega/blob/main/deploy/lambda/README.md">deploy/lambda/README.md</a>.
     </p>
 

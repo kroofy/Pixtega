@@ -22,8 +22,16 @@ fn unreserved_validator_bytes_are_kept_and_all_others_percent_encoded() {
     let etag = derived_etag(&identity("aZ09-._~ /\"é"), &TRANSFORM);
     assert_eq!(
         etag.as_str(),
-        format!("\"{DERIVATION_GENERATION}:640:webp:75:aZ09-._~%20%2F%22%C3%A9\"")
+        format!("W/\"{DERIVATION_GENERATION}:640:webp:75:aZ09-._~%20%2F%22%C3%A9\"")
     );
+}
+
+#[test]
+fn derived_etags_are_weak_even_for_a_strong_upstream_validator() {
+    let strong = ObjectIdentity::strong("v1");
+    assert!(derived_etag(&strong, &TRANSFORM)
+        .as_str()
+        .starts_with("W/\""));
 }
 
 #[test]
@@ -40,7 +48,9 @@ fn any_tag_in_an_if_none_match_list_matches() {
     let tag = etag.as_str();
     assert!(etag.matches_if_none_match(&format!("\"other\", {tag}")));
     assert!(etag.matches_if_none_match(&format!("{tag}, \"other\"")));
-    assert!(etag.matches_if_none_match(&format!("W/\"other\" , W/{tag}")));
+    // Weak comparison: the tag also matches without its `W/` prefix.
+    let opaque = tag.strip_prefix("W/").expect("derived tags are weak");
+    assert!(etag.matches_if_none_match(&format!("W/\"other\" , {opaque}")));
     assert!(!etag.matches_if_none_match("\"other\", \"another\""));
 }
 

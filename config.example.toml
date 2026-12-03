@@ -5,6 +5,10 @@ allowed_widths = [320, 640, 1280, 1920]
 
 max_download_bytes = 52428800
 max_source_megapixels = 100
+# AVIF sources decode whole whatever the output width, at about 20 MB per
+# megapixel (twice that with transparency), so they get their own limit.
+# Optional; at most max_source_megapixels, which is also the default.
+max_avif_source_megapixels = 25
 download_timeout_ms = 10000
 # Whole-request deadline. Waiting for a max_concurrent_derivations permit,
 # the source fetch (download_timeout_ms, which must not exceed this), and
@@ -26,6 +30,10 @@ max_concurrent_derivations = 8
 # once that lifetime runs out.
 success_ttl_seconds = 31536000
 success_immutable = true
+# How long a CDN keeps a 200 before revalidating, while browsers keep
+# success_ttl_seconds. Added to 200s and 304s as s-maxage. Optional; at
+# most success_ttl_seconds.
+success_shared_ttl_seconds = 86400
 not_found_ttl_seconds = 60
 
 [formats.webp]

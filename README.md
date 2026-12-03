@@ -71,7 +71,7 @@ keeps its original dimensions.
 
 | Response | Cache-Control |
 | --- | --- |
-| 200 | `public, max-age={success_ttl_seconds}`, plus `, immutable` when `success_immutable = true` |
+| 200 | `public, max-age={success_ttl_seconds}`, plus `, s-maxage={success_shared_ttl_seconds}` when that is set and `, immutable` when `success_immutable = true` |
 | 304 | same policy the matching 200 would have used |
 | 404 | `public, max-age={not_found_ttl_seconds}` |
 | every other error | `no-store` |
@@ -99,12 +99,37 @@ set `success_immutable = true` for paths that can change.
 
 A 200 carries an `ETag` when the Source exposed an object identity (S3
 `ETag`/`VersionId`, HTTP `ETag`, or filesystem mtime+size+key). The tag
-is that identity plus the resolved Transform. Weak upstream tags stay
-weak; filesystem identity is always weak. A caller (or CDN) that sends
-`If-None-Match` gets `304 Not Modified` when the identity still matches,
-without a source-body fetch or encode. A HEAD the origin refuses (other
-than timeout) is ignored and the service fetches instead. No identity,
-or a mismatch, is a normal 200. There is no `Last-Modified`.
+is that identity plus the resolved Transform plus a derivation
+generation, and it is always weak (`W/"…"`): the same source and
+Transform give the same picture, but not necessarily the same bytes
+across libvips builds. A caller (or CDN) that sends `If-None-Match` gets
+`304 Not Modified` when the tag still matches, without a source-body
+fetch or encode. A HEAD the origin refuses (other than timeout) is
+ignored and the service fetches instead. No identity, or a mismatch, is
+a normal 200. There is no `Last-Modified`. The generation changes only
+when caches should pick up new output for unchanged sources; a release
+that changes it says so.
+
+#### Behind a CDN
+
+Browsers and the CDN can keep a 200 for different lifetimes. Keep the
+year-long `immutable` policy above for browsers and give the CDN about a
+day with `success_shared_ttl_seconds = 86400`, sent as `s-maxage`, which
+browsers ignore. CloudFront's cache policy **Maximum TTL** must not be
+lower (its one-year default is fine). Each day a requested image is
+revalidated with `If-None-Match`, which costs a metadata lookup at the
+source (a 304) unless the source or the generation changed. A new
+release's output therefore reaches the CDN within a day without
+invalidations; browsers that already hold an image
+keep it until their own lifetime ends. To replace everything at the CDN
+at once, invalidate `/*`.
+
+Also recommended in front of the service:
+
+- **Origin Shield**, so concurrent misses for the same image from many
+  edge locations reach the service once.
+- **An AWS WAF rate-based rule** on the distribution. The service cannot
+  tell clients apart behind CloudFront; the edge can.
 
 ### Error taxonomy
 
@@ -116,7 +141,7 @@ Errors are JSON: `{ "error": "message" }`.
 | 404 | the Source answered authoritatively that the object is absent |
 | 405 | method other than GET or HEAD |
 | 500 | flatten/encode failed after a valid source was accepted |
-| 502 | Source answered without a usable object: permission denied, unexpected upstream status, oversized content, undecodable or unsupported image bytes |
+| 502 | Source answered without a usable object: permission denied, unexpected upstream status, oversized content (including an output taller or wider than the encoder accepts: 16383 px for WebP, 16384 for AVIF, 65500 for JPEG), undecodable or unsupported image bytes |
 | 504 | fetching the Source timed out, or the whole request exceeded `request_timeout_ms` |
 
 Permission denial is always 502, never 404, so a misconfigured bucket
@@ -137,12 +162,14 @@ Key limits:
 | `allowed_widths` | each in 1..=16384 | the closed Width Allowlist |
 | `max_download_bytes` | 1..=104857600 | source size cap, enforced on the advertised length and again while streaming |
 | `max_source_megapixels` | 1..=500 | decode bomb guard, checked from header metadata before decoding |
+| `max_avif_source_megapixels` | 1..=`max_source_megapixels` | the same guard for AVIF sources, which decode whole at about 20 MB per megapixel (optional, defaults to `max_source_megapixels`) |
 | `download_timeout_ms` | 1..=60000 | one timeout over the whole source exchange; never larger than `request_timeout_ms` |
 | `request_timeout_ms` | 1..=300000 | whole-request deadline (optional, default 9000); permit wait, fetch, and processing spend from this one budget |
 | `max_redirects` | 0..=10 | HTTP(S) redirect bound (same origin, same base path only) |
 | `max_concurrent_derivations` | 1..=64 | process-wide fetch+process permits |
 | `success_ttl_seconds` | 1..=31536000 | cache lifetime of 200s; one year is recommended with content-hashed source names |
 | `success_immutable` | `true` \| `false` | add `immutable` to 200s (optional, default `false`); only for source paths that are never overwritten |
+| `success_shared_ttl_seconds` | 1..=`success_ttl_seconds` | add `s-maxage` to 200s and 304s: how long a CDN keeps them before revalidating, while browsers keep `success_ttl_seconds` (optional, default: left out) |
 | `not_found_ttl_seconds` | 1..=3600 | cache lifetime of 404s |
 
 `request_timeout_ms` is the deadline for answering one request: waiting for
@@ -297,7 +324,7 @@ depending on the format and the output width. An AVIF source is decoded
 whole whatever the output width, at about 20 MB per megapixel and twice
 that with transparency, so a 38 megapixel AVIF peaks above 700 MB. If
 your sources include AVIF, size memory for `max_concurrent_derivations`
-of the largest at once, or lower `max_source_megapixels`.
+of the largest at once, or lower `max_avif_source_megapixels`.
 `scripts/bench/bench.sh` measures all of this for any image.
 
 ## JavaScript client
@@ -318,14 +345,20 @@ One structured JSON completion event per request on stdout, with status, a
 stable outcome from a closed set (`success`, `rejected_request`,
 `not_found`, `timeout`, `source_too_large`, `source_unavailable`,
 `undecodable_source`, `flatten_failed`, `encode_failed`),
-mount, output width/format, upstream status, byte counts, and elapsed
-milliseconds. When a source failure carries an internal `detail` (for
-example `s3 dispatch failure` vs `s3 service error: AccessDenied`), a
-separate `{"event":"source_error","level":"warn","detail":"..."}` line is
-emitted immediately before `request_completed`. A processing failure
-(undecodable source, flatten, or encode) likewise emits
-`{"event":"process_error","level":"error","detail":"..."}` with the libvips
-diagnostic. `detail` is for logs only
+mount, output width/format, upstream status, byte counts, elapsed
+milliseconds, and a `request_id`. It also says where the time went:
+`identify_ms` (the `If-None-Match` lookup), `wait_ms` (waiting for a
+derivation permit), `fetch_ms`, and `process_ms`, each present only when
+that stage ran, and for a timeout, `timeout_phase` (`identify`, `queue`,
+`fetch`, or `process`). The `request_id` is the caller's `X-Request-Id`,
+else CloudFront's `X-Amz-Cf-Id`, else generated. When a source failure
+carries an internal `detail` (for example `s3 dispatch failure` vs
+`s3 service error: AccessDenied`), a separate
+`{"event":"source_error","level":"warn","request_id":"...","detail":"..."}`
+line is emitted immediately before `request_completed`. A processing
+failure (undecodable source, flatten, or encode) likewise emits
+`{"event":"process_error","level":"error","request_id":"...","detail":"..."}`
+with the libvips diagnostic. `detail` is for logs only
 and never appears in the client JSON body. Response bodies, credentials,
 and query strings are never logged.
 

@@ -143,30 +143,58 @@ pub fn verify_encoders(formats: &[OutputFormat]) -> Result<(), ConfigError> {
     Ok(())
 }
 
+/// Source size limits, checked from the header before any pixel is
+/// decoded. In units of 1_000_000 oriented pixels.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PixelLimits {
+    pub max_source_megapixels: u64,
+    /// AVIF sources decode whole whatever the output width, at about 20 MB
+    /// per megapixel, so they get their own, usually lower, limit.
+    pub max_avif_source_megapixels: u64,
+}
+
+/// The largest output dimension each encoder accepts, measured against
+/// libvips 8.18: WebP stops at 16383 px, libjpeg at 65500, and libheif's
+/// AV1 encoder at 16384. An output past these fails in the encoder, after
+/// the whole decode has been paid for.
+fn max_output_dimension(format: OutputFormat) -> u64 {
+    match format {
+        OutputFormat::Webp => 16_383,
+        OutputFormat::Jpeg => 65_500,
+        OutputFormat::Avif => 16_384,
+    }
+}
+
 /// Derive one image: decode `source_bytes`, apply the pipeline above, and
 /// encode under `transform`.
 ///
-/// `max_source_megapixels` bounds the oriented `width * height` (checked
-/// u64 arithmetic, in units of 1_000_000 pixels). If either side of the
-/// comparison overflows u64, the source is rejected as too large.
+/// `limits` bound the oriented `width * height` (checked u64 arithmetic,
+/// in units of 1_000_000 pixels); AVIF sources use their own limit. If
+/// either side of the comparison overflows u64, the source is rejected as
+/// too large. So is a source whose output would exceed what the encoder
+/// accepts on either axis (a very tall image narrower than the request is
+/// never downscaled).
+///
+/// `source_bytes` is taken by value and freed once the pixels are decoded,
+/// so it is not held through the encode.
 ///
 /// This is CPU-bound synchronous work; the HTTP layer runs it on a blocking
 /// thread while holding a derivation permit.
 pub fn process_image(
-    source_bytes: &[u8],
+    source_bytes: Vec<u8>,
     transform: &Transform,
-    max_source_megapixels: u64,
+    limits: &PixelLimits,
 ) -> Result<Vec<u8>, ProcessError> {
-    let kind = sniff_loader(source_bytes)?;
+    let kind = sniff_loader(&source_bytes)?;
 
-    if kind == SniffedKind::Heif && !is_avif_brand(source_bytes) {
+    if kind == SniffedKind::Heif && !is_avif_brand(&source_bytes) {
         return Err(undecodable("HEIF container is not AVIF (ftyp brand)"));
     }
 
     // Header-only open: libvips reads metadata immediately but defers all
     // pixel decoding until pixels are pulled, which never happens on this
     // handle.
-    let header = VipsImage::new_from_buffer(source_bytes, "").map_err(|e| {
+    let header = VipsImage::new_from_buffer(&source_bytes, "").map_err(|e| {
         undecodable(format!(
             "cannot read image header: {}",
             describe_vips_error(&e)
@@ -176,7 +204,7 @@ pub fn process_image(
     if header.get_n_pages() > 1 {
         return Err(undecodable("animated or multi-page input"));
     }
-    if kind == SniffedKind::Webp && webp_vp8x_animated(source_bytes) {
+    if kind == SniffedKind::Webp && webp_vp8x_animated(&source_bytes) {
         return Err(undecodable("animated WebP input"));
     }
 
@@ -196,8 +224,13 @@ pub fn process_image(
     };
     drop(header);
 
+    let max_megapixels = if kind == SniffedKind::Heif {
+        limits.max_avif_source_megapixels
+    } else {
+        limits.max_source_megapixels
+    };
     let pixels = oriented_w.checked_mul(oriented_h);
-    let limit = max_source_megapixels.checked_mul(1_000_000);
+    let limit = max_megapixels.checked_mul(1_000_000);
     match (pixels, limit) {
         (Some(p), Some(l)) if p <= l => {}
         _ => return Err(ProcessError::TooManyPixels),
@@ -227,8 +260,20 @@ pub fn process_image(
         output_profile: Some("srgb".to_string()),
         ..ThumbnailBufferOptions::default()
     };
-    let resized = ops::thumbnail_buffer_with_opts(source_bytes, target_width, &thumb_options)
+    let resized = ops::thumbnail_buffer_with_opts(&source_bytes, target_width, &thumb_options)
         .map_err(|e| undecodable(format!("cannot decode source: {}", describe_vips_error(&e))))?;
+
+    // A source narrower than the request is not downscaled, so a very
+    // tall one keeps its height; refuse what the encoder would reject
+    // before decoding and encoding it. The pipeline is usually still lazy
+    // here, so no pixel has been decoded. One that thumbnail must rotate
+    // (EXIF orientation 5..=8) is already decoded inside thumbnail_buffer;
+    // its cost stays within the megapixel limit, and it is still refused
+    // before the encode.
+    let longest = resized.get_width().max(resized.get_height());
+    if u64::try_from(longest).unwrap_or(u64::MAX) > max_output_dimension(transform.format) {
+        return Err(ProcessError::TooManyPixels);
+    }
 
     // Force full evaluation now. Truncated or corrupt pixel data fails here
     // (a source problem), instead of surfacing later inside the encoder.
@@ -238,6 +283,8 @@ pub fn process_image(
             describe_vips_error(&e)
         ))
     })?;
+    // The decoded copy owns its pixels; the source is not needed again.
+    drop(source_bytes);
 
     // Alpha policy: WebP and AVIF preserve transparency; JPEG cannot carry
     // it, so flatten onto white — but only when alpha is actually present.

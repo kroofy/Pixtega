@@ -386,6 +386,52 @@ fn success_immutable_defaults_to_false_and_accepts_booleans() {
 }
 
 // ---------------------------------------------------------------------------
+// max_avif_source_megapixels: optional, at most max_source_megapixels.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn max_avif_source_megapixels_defaults_to_the_general_limit() {
+    let config = load(&valid_config()).expect("baseline configuration must parse");
+    assert_eq!(config.max_avif_source_megapixels, 10);
+    for value in ["1", "10"] {
+        let toml = format!("max_avif_source_megapixels = {value}\n{}", valid_config());
+        let config = load(&toml).expect("in-range value must parse");
+        assert_eq!(config.max_avif_source_megapixels.to_string(), value);
+    }
+    // Above max_source_megapixels (10 here), or below 1.
+    for value in ["0", "11"] {
+        let toml = format!("max_avif_source_megapixels = {value}\n{}", valid_config());
+        assert_rejected(&toml, "max_avif_source_megapixels");
+    }
+}
+
+// ---------------------------------------------------------------------------
+// success_shared_ttl_seconds: optional, at most success_ttl_seconds.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn success_shared_ttl_seconds_is_optional_and_bounded_by_the_browser_ttl() {
+    let config = load(&valid_config()).expect("baseline configuration must parse");
+    assert_eq!(config.success_shared_ttl_seconds, None);
+    // success_ttl_seconds is 60 in the baseline.
+    for value in ["1", "60"] {
+        let toml = format!("success_shared_ttl_seconds = {value}\n{}", valid_config());
+        let config = load(&toml).expect("in-range value must parse");
+        assert_eq!(
+            config
+                .success_shared_ttl_seconds
+                .map(|v| v.to_string())
+                .as_deref(),
+            Some(value)
+        );
+    }
+    for value in ["0", "61"] {
+        let toml = format!("success_shared_ttl_seconds = {value}\n{}", valid_config());
+        assert_rejected(&toml, "success_shared_ttl_seconds");
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Format policies.
 // ---------------------------------------------------------------------------
 
